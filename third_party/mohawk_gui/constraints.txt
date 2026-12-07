@@ -3,7 +3,7 @@ PyQt6==6.12.1
 bandit==1.9.4
 black==26.10.1
 certifi==2026.11.20
-cryptography==50.0.2
+cryptography==51.0.1
 fastapi==0.165.1
 flake8==7.5.0
 mypy==2.4.1
@@ -14,4 +14,4 @@ pytest==9.2.0
 python-dotenv==1.2.4
 requests==2.34.2
 safety==3.2.9
-uvicorn==0.54.0
+uvicorn==0.55.0
