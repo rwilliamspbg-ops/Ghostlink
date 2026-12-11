@@ -41,14 +41,24 @@ This document summarizes current security assumptions for Ghost-Link runtime and
   dev, forced on when the server binds a non-loopback address. Off by
   default; enable via `POST /api/security/pqc/enable` (takes effect on next
   restart) and confirm with `GET /api/security/pqc/state`.
-- **Encrypted RPC transport** (`rpc_tls`): a dual TCP proxy that terminates
-  TLS on the contributor side and forwards decrypted traffic to the local
-  `ggml-rpc-server` over plaintext loopback. Uses the same PQC-hybrid key
-  exchange as the HTTP API TLS. Opt-in via `enable_rpc_tls` setting; when
-  enabled and the bind address is non-loopback, the contributor runs a TLS
-  terminator and the coordinator connects to the TLS port instead of the raw
-  ggml-rpc port. Plaintext connections are rejected during the TLS handshake.
-  This closes the gap where `ggml-rpc`'s byte stream was previously plain TCP.
+- **Encrypted RPC transport with enforced policy** (`rpc_tls` +
+  `rpc_cluster`): a dual TCP proxy terminates TLS on the contributor side and
+  forwards decrypted traffic to the local `ggml-rpc-server` over plaintext
+  loopback, using the same PQC-hybrid key exchange as the HTTP API TLS.
+  Opt-in via `enable_rpc_tls`; when enabled on a non-loopback bind, the
+  terminator owns the public port and enforces `rpc_allowed_peers` plus live
+  `rpc_shared_secret` admission after the handshake. Non-loopback TLS with
+  either missing rejects the configuration: the node logs an error, does not
+  bind ggml-rpc publicly, starts no terminator, does not advertise, and never
+  panics. With TLS enabled, ggml-rpc always binds the internal loopback port
+  (`rpc_port + 1000`); the HMAC auth port remains on `rpc_port + 2000`. The
+  coordinator uses a verified TLS client proxy per peer, excludes peers whose
+  probe fails, and recomputes the tensor split; it does not fall back to raw
+  plaintext and returns a clear error if every peer fails. Plaintext peers are
+  rejected during the TLS handshake. This is confidentiality + admission
+  control, **not mTLS**: the contributor certificate is self-signed and the
+  coordinator presents no client certificate, so mutual authentication is
+  still open (see Roadmap Notes).
 - **ggml-rpc Build Fingerprint Matching & Default Unknown Exclusion**:
   `rpc_cluster::discover_rpc_peers` and `evaluate_peer` enforce matching `llama.cpp`
   build fingerprints (`rpc_build_id`). By default, peers with unknown or missing build
@@ -66,9 +76,27 @@ This document summarizes current security assumptions for Ghost-Link runtime and
   time-limited admission for its source IP, which the allowlist proxy then
   requires in addition to plain IP membership. A fresh nonce per handshake
   defeats replay. **Off by default** — distributing the secret across a
-  cluster's nodes is a manual, opt-in step. This does **not** encrypt the RPC
-  byte stream itself (upstream llama.cpp's `--rpc` client leaves no protocol
-  slot for that); it is a peer-admission control, not transport encryption.
+  cluster's nodes is a manual, opt-in step. This handshake authorizes the
+  source IP for a bounded window; with `enable_rpc_tls` the RPC byte stream is
+  additionally encrypted by the TLS terminator, which enforces the same
+  allowlist/admission policy. Without TLS, the stream remains plaintext (see
+  Known Limitations). The handshake is admission control, not transport
+  encryption by itself.
+- **Authenticated mDNS and replay-hardened UDP discovery** (2026-12-10):
+  when a shared discovery token is configured, mDNS advertisements carry
+  `_gl_addrs` (signed address list) and `_gl_auth` (HMAC over the domain,
+  port, `v2|timestamp|nonce` prefix, and every other TXT property,
+  key-sorted). The verifier requires the resolved IP to be in the signed
+  address list and the port to match, so re-pointing a valid TXT fails.
+  Verified discovery drops unsigned, stale, forged, or re-pointed records and
+  never lets an unverified record override a verified peer. UDP v2 now
+  verifies the MAC before inserting the replay nonce (forged datagrams cannot
+  poison the cache), enforces `max_datagram_size` before parsing, and treats
+  `EMSGSIZE`/`WSAEMSGSIZE` as drops. Zero-config discovery remains unsigned;
+  token enforcement is opt-in and fail-closed if a token is required but
+  absent. Residual: replay state is per listener/process (not durable/shared),
+  there is no rate limiting, and an on-path attacker can replay a captured
+  authenticated mDNS record from its signed IP within its max-age window.
 - **Durable, bounded audit trail with CEF/JSON export and rotation** (since 2.0.0,
   `crates/ghost-link/src/audit_log.rs`): every audit event (auth failures,
   JWT refresh, PQC enable, key management, tool-call approve/deny) is written
@@ -167,26 +195,27 @@ This document summarizes current security assumptions for Ghost-Link runtime and
 
 ## Threats and Risks
 
-- Discovery spoofing or replay on untrusted LAN segments.
+- Discovery spoofing or replay on untrusted LAN segments (mitigated for token-authenticated UDP/mDNS; zero-config remains unauthenticated).
+- On-path replay of a captured authenticated mDNS record within its max-age window (no nonce cache by design).
+- UDP flooding / valid-datagram exhaustion of the bounded replay cache or CPU (no rate limiting).
 - Token leakage or weak token management for authenticated transport.
 - MITM/tampering on networks where integrity and confidentiality controls are insufficient.
+- Mixed TLS/non-TLS clusters: peers or loads may be excluded or fail closed rather than silently downgrade; operational/config complexity.
 - Environment-dependent performance baselines causing noisy deployment decisions.
 
 ## Production Recommendations
 
 1. Network trust boundaries:
-- Treat discovery traffic as trusted-LAN only unless additional protections are added.
-- Restrict broadcast/multicast scope via network segmentation.
+- Treat unauthenticated discovery as trusted-LAN only. When a token is configured, enforce UDP auth and verified mDNS; restrict broadcast/multicast scope via network segmentation.
 
 2. Credential hygiene:
 - Use strong, rotated auth tokens from secret managers.
 - Do not hardcode tokens in scripts, configs, or container images.
 
 3. Transport protection:
-- Add optional mTLS for inter-node comms where confidentiality/integrity are required.
-- The API server's own PQC-hybrid TLS (see Current Controls above) is real
-  and available today; mTLS between fabric nodes themselves is still the
-  open item.
+- Use `enable_rpc_tls` for non-loopback RPC, with both `rpc_allowed_peers` and `rpc_shared_secret` set; the terminator fails closed if either is missing.
+- RPC TLS is one-way (self-signed contributor cert, no client certificate) plus HMAC admission. mTLS between fabric nodes remains the open item for mutual authentication; use a VPN/private network or a terminating proxy where mutual auth is required.
+- The API server's own PQC-hybrid TLS (see Current Controls above) is real and available today; mTLS between fabric nodes themselves is still the open item.
 
 4. Observability and audit:
 - Log auth failures, discovery drop reasons, and repeated malformed frames.
@@ -206,8 +235,8 @@ This document summarizes current security assumptions for Ghost-Link runtime and
 Future security milestones should include:
 
 - Optional mTLS mode in *fabric/runtime* transport (node-to-node), distinct
-  from the API server's TLS above. The `rpc_shared_secret` handshake (2.0.0)
-  authenticates RPC peer admission but does not encrypt the RPC stream
-  itself — this remains the open gap.
+  from the API server's TLS above. The RPC TLS terminator (2.7.0) provides
+  encryption plus allowlist/HMAC admission but is one-way; mutual certificate
+  authentication remains the open gap.
 - Enforced deprecation timeline for legacy CRC32 compatibility mode.
 - Formal threat model review cadence tied to release checkpoints.

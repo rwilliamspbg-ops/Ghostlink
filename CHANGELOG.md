@@ -7,6 +7,12 @@ All notable changes to Ghostlink Studio are documented here.
 
 ## [Unreleased]
 
+### Security
+
+- **RPC TLS trust matrix enforced and fail-closed** (`crates/ghost-link/src/rpc_cluster.rs`, `crates/ghost-link/src/rpc_tls.rs`, `crates/ghost-link/src/main.rs`): the contributor TLS terminator now enforces `rpc_allowed_peers` and live `rpc_shared_secret` admission after the handshake; non-loopback TLS with an incomplete policy refuses to contribute, binds no public RPC port, starts no terminator, and advertises nothing. With TLS enabled, ggml-rpc always binds the internal loopback port and the terminator owns the public port. The coordinator excludes peers whose TLS client-proxy probe fails and recomputes the tensor split; it never falls back to raw plaintext and returns a clear error if every peer fails.
+- **Authenticated mDNS and replay-hardened UDP discovery** (`crates/ghostlink-core/src/mdns.rs`, `crates/ghostlink-core/src/discovery.rs`, `crates/ghost-link/src/main.rs`): optional authenticated mDNS signs the address list, all TXT properties, port, timestamp and nonce; verification rejects unsigned, forged, stale, or re-pointed records. UDP verifies the MAC before inserting the replay nonce, enforces `max_datagram_size` before parsing, and treats `EMSGSIZE`/`WSAEMSGSIZE` as drops. When a discovery auth token is configured, UDP enforcement and verified mDNS are used; the zero-config path is unchanged.
+- **Verification**: `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo fmt --all --check` pass. Live probes confirm the fail-closed refusal (no public RPC listener) and the valid-policy topology (ggml-rpc on loopback, auth port, TLS terminator on the public port).
+
 ## [2.7.0] - 2026-11-16
 
 ### Added

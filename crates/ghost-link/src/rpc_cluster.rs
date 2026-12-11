@@ -136,8 +136,11 @@ fn admission_is_valid(expiry: Instant, now: Instant) -> bool {
 }
 
 /// Records `ip` as admitted for `RPC_ADMISSION_TTL` from now. Called by the
-/// auth-port handshake handler on a successful HMAC match.
-fn admit_peer(ip: IpAddr) {
+/// auth-port handshake handler on a successful HMAC match. `pub(crate)` so
+/// the TLS terminator's tests can admit a unique test IP (the real registry
+/// is process-global; tests use dedicated addresses rather than 127.0.0.1,
+/// which other tests share).
+pub(crate) fn admit_peer(ip: IpAddr) {
     let registry = admissions_registry();
     let mut guard = registry.lock().unwrap_or_else(|p| p.into_inner());
     guard.insert(ip, Instant::now() + RPC_ADMISSION_TTL);
@@ -146,7 +149,7 @@ fn admit_peer(ip: IpAddr) {
 /// Whether `ip` currently holds a live admission grant. Opportunistically
 /// prunes expired entries on every check — the registry only ever holds as
 /// many entries as recently-handshaking peers, so this stays cheap.
-fn is_admitted(ip: &IpAddr) -> bool {
+pub(crate) fn is_admitted(ip: &IpAddr) -> bool {
     let registry = admissions_registry();
     let mut guard = registry.lock().unwrap_or_else(|p| p.into_inner());
     let now = Instant::now();
@@ -160,8 +163,23 @@ fn is_admitted(ip: &IpAddr) -> bool {
 /// loopback-socket test in this file's suite shares a single source IP
 /// against (127.0.0.1), making "is NOT admitted" unreliable to assert from
 /// a real connection once any other test has legitimately admitted it.
-fn connection_allowed(ip_ok: bool, require_admission: bool, admitted: bool) -> bool {
+pub(crate) fn connection_allowed(ip_ok: bool, require_admission: bool, admitted: bool) -> bool {
     ip_ok && (!require_admission || admitted)
+}
+
+/// True when `host` denotes a loopback interface (literal `localhost` or a
+/// loopback IP literal). Shared by the TLS-policy and allowlist-proxy
+/// decisions so they agree on what "loopback" means. A hostname that is not
+/// `localhost` and not an IP literal is treated as non-loopback (fail closed):
+/// it cannot be proven to be local, so requiring the full security policy is
+/// the safe reading.
+pub(crate) fn is_loopback_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
 }
 
 /// Offset added to the publicly-advertised `rpc_port` to derive the
@@ -188,6 +206,27 @@ const RPC_PEER_MIN_DELIVERY_RATIO: f32 = 0.90;
 /// `ensure_contributing` every 30s) doesn't try to bind the public port a
 /// second time.
 static RPC_ALLOWLIST_PROXY_STARTED: OnceLock<()> = OnceLock::new();
+
+/// Set when this process must not advertise itself as an RPC contributor or
+/// serve contribution work: RPC TLS is enabled on a non-loopback bind with an
+/// incomplete security policy (fail closed), or the TLS terminator failed to
+/// bind. Once set it stays set for the process lifetime — the settings that
+/// affect contributor startup only take effect on restart, so a policy
+/// violation can't clear itself mid-process. `main.rs` consults this before
+/// advertising and before starting the TLS terminator, so a failed startup
+/// can't silently re-enable the public ggml-rpc port.
+static RPC_CONTRIBUTION_BLOCKED: OnceLock<String> = OnceLock::new();
+
+/// Returns the reason contribution is blocked, if it is (owned to avoid
+/// leaking a lifetime tied to the process-global static into callers).
+pub fn rpc_contribution_blocked() -> Option<String> {
+    RPC_CONTRIBUTION_BLOCKED.get().cloned()
+}
+
+/// Permanently blocks RPC contribution/advertisement for this process.
+pub(crate) fn block_rpc_contribution(reason: impl Into<String>) {
+    let _ = RPC_CONTRIBUTION_BLOCKED.set(reason.into());
+}
 
 const MAX_CONSECUTIVE_RESTARTS: u32 = 10;
 const INITIAL_BACKOFF_SECS: u64 = 1;
@@ -463,7 +502,7 @@ pub fn validate_derived_ports(rpc_port: u16) -> Result<(u16, u16), String> {
 }
 
 fn warn_unauthenticated_rpc(
-    use_proxy: bool,
+    frontend: RpcFrontend,
     spawn_host: &str,
     spawn_port: u16,
     bind_host: &str,
@@ -471,35 +510,64 @@ fn warn_unauthenticated_rpc(
     allowed_peers_len: usize,
     secret_is_empty: bool,
 ) {
-    if !use_proxy {
-        tracing::warn!(
-            "rpc_cluster: starting ggml-rpc-server on {spawn_host}:{spawn_port} \u{2014} this \
-             exposes local compute (GPU/CPU) to the network with NO AUTHENTICATION (an upstream \
-             llama.cpp limitation, not Ghostlink's), NO IP ALLOWLIST (rpc_allowed_peers is \
-             empty), and NO SHARED-SECRET HANDSHAKE (rpc_shared_secret is empty). Only enable \
-             contribute_compute on a network you trust, the same assumption UDP/mDNS discovery \
-             already makes. Set rpc_allowed_peers and/or rpc_shared_secret in settings to \
-             restrict which hosts may submit compute jobs."
-        );
-    } else {
-        tracing::warn!(
-            "rpc_cluster: starting ggml-rpc-server on loopback ({spawn_host}:{spawn_port}), \
-             fronted by an allowlist proxy on {bind_host}:{port} restricted to {allowed_peers_len} \
-             rpc_allowed_peers entries{} \u{2014} ggml-rpc-server itself still has NO \
-             AUTHENTICATION of its own (an upstream llama.cpp limitation).",
-            if secret_is_empty {
-                ", with NO rpc_shared_secret handshake required \u{2014} a device already \
-                 inside an allowlisted range isn't stopped by IP allowlisting alone"
-                    .to_string()
-            } else {
-                ", and requiring a live rpc_shared_secret handshake admission before splicing \
-                 any connection through"
-                    .to_string()
-            }
-        );
+    match frontend {
+        RpcFrontend::Direct => {
+            tracing::warn!(
+                "rpc_cluster: starting ggml-rpc-server on {spawn_host}:{spawn_port} — this \
+                 exposes local compute (GPU/CPU) to the network with NO AUTHENTICATION (an upstream \
+                 llama.cpp limitation, not Ghostlink's), NO IP ALLOWLIST (rpc_allowed_peers is \
+                 empty), and NO SHARED-SECRET HANDSHAKE (rpc_shared_secret is empty). Only enable \
+                 contribute_compute on a network you trust, the same assumption UDP/mDNS discovery \
+                 already makes. Set rpc_allowed_peers and/or rpc_shared_secret in settings to \
+                 restrict which hosts may submit compute jobs."
+            );
+        }
+        RpcFrontend::AllowlistProxy => {
+            tracing::warn!(
+                "rpc_cluster: starting ggml-rpc-server on loopback ({spawn_host}:{spawn_port}), \
+                 fronted by an allowlist proxy on {bind_host}:{port} restricted to {allowed_peers_len} \
+                 rpc_allowed_peers entries{} — ggml-rpc-server itself still has NO \
+                 AUTHENTICATION of its own (an upstream llama.cpp limitation).",
+                if secret_is_empty {
+                    ", with NO rpc_shared_secret handshake required — a device already \
+                     inside an allowlisted range isn't stopped by IP allowlisting alone"
+                        .to_string()
+                } else {
+                    ", and requiring a live rpc_shared_secret handshake admission before splicing \
+                     any connection through"
+                        .to_string()
+                }
+            );
+        }
+        RpcFrontend::TlsTerminator => {
+            tracing::warn!(
+                "rpc_cluster: starting ggml-rpc-server on loopback ({spawn_host}:{spawn_port}), \
+                 fronted by the RPC TLS terminator on {bind_host}:{port} restricted to \
+                 {allowed_peers_len} rpc_allowed_peers entries{} — the terminator enforces the \
+                 allowlist{} before forwarding plaintext to ggml-rpc-server, which itself still \
+                 has NO AUTHENTICATION of its own (an upstream llama.cpp limitation).",
+                if secret_is_empty {
+                    " with NO rpc_shared_secret admission required — a device already inside an \
+                     allowlisted range isn't stopped by IP allowlisting alone"
+                        .to_string()
+                } else {
+                    " and requiring a live rpc_shared_secret handshake admission".to_string()
+                },
+                if secret_is_empty {
+                    ""
+                } else {
+                    " and admission"
+                },
+            );
+        }
     }
 }
 
+/// Ensures this node contributes RPC compute, binding `ggml-rpc-server` to the
+/// internal loopback port whenever a public front end (allowlist proxy or TLS
+/// terminator) is in use. Returns `Err` — and blocks contribution/advertisement
+/// for the process — when the configuration fails closed (RPC TLS on a
+/// non-loopback bind without both an allowlist and a non-whitespace secret).
 pub fn ensure_contributing(
     bind_host: &str,
     port: u16,
@@ -507,7 +575,7 @@ pub fn ensure_contributing(
     shared_secret: &str,
     rt_handle: &Handle,
     enable_rpc_tls: bool,
-) {
+) -> Result<(), String> {
     let handle = supervisor_handle();
     let mut sup = match handle.lock() {
         Ok(guard) => guard,
@@ -519,36 +587,64 @@ pub fn ensure_contributing(
         tracing::error!("rpc_cluster: rpc_shared_secret is whitespace-only; treating as unset.");
     }
 
-    let (internal_port, _auth_port) = match validate_derived_ports(port) {
-        Ok(ports) => ports,
+    // Decide the frontend before touching any port or spawning the child. With
+    // RPC TLS on a non-loopback bind, an incomplete allowlist/secret policy is
+    // a hard failure: ggml-rpc goes to the internal loopback port and the TLS
+    // terminator owns the public port (enforcing the same allowlist/admission
+    // policy itself). Never bind ggml-rpc directly to the public port and
+    // never advertise while the policy is invalid.
+    let (frontend, spawn_host, spawn_port, internal_port) = match plan_rpc_frontend(
+        bind_host,
+        port,
+        allowed_peers,
+        trimmed_secret,
+        enable_rpc_tls,
+    ) {
+        Ok(plan) => plan,
         Err(err) => {
-            tracing::error!("rpc_cluster: invalid derived ports for rpc_port {port}: {err}");
-            return;
+            block_rpc_contribution(format!("{bind_host}:{port}: {err}"));
+            tracing::error!(
+                "rpc_cluster: refusing to contribute RPC compute on {bind_host}:{port} \
+                 with enable_rpc_tls — fail closed (not binding ggml-rpc to the public port, \
+                 not starting an unauthenticated TLS terminator, not advertising): {err}"
+            );
+            return Err(err);
         }
     };
 
-    let use_proxy = !allowed_peers.is_empty() || !trimmed_secret.is_empty();
-    let (spawn_host, spawn_port): (String, u16) = if !use_proxy {
-        (bind_host.to_string(), port)
-    } else {
-        maybe_start_allowlist_proxy(
+    // If the configured listen target moved (e.g. TLS was enabled after a
+    // previous plain/public child was started), stop the old child so it can't
+    // hold the public port and force the TLS terminator's bind to fail. With
+    // static startup settings this is a no-op; it makes the transition safe.
+    if sup.child.is_some() && (sup.spawn_host != spawn_host || sup.spawn_port != spawn_port) {
+        tracing::warn!(
+            "rpc_cluster: RPC contributor listen target changed ({}:{} -> {}:{}) — restarting it",
+            sup.spawn_host,
+            sup.spawn_port,
+            spawn_host,
+            spawn_port
+        );
+        sup.stop();
+    }
+
+    match frontend {
+        RpcFrontend::AllowlistProxy => maybe_start_allowlist_proxy(
             bind_host,
             port,
             internal_port,
             allowed_peers,
             trimmed_secret,
             rt_handle,
-            enable_rpc_tls,
-        );
-        ("127.0.0.1".to_string(), internal_port)
-    };
+        ),
+        RpcFrontend::TlsTerminator | RpcFrontend::Direct => {}
+    }
     maybe_start_auth_port(bind_host, port, trimmed_secret, rt_handle);
 
     sup.spawn_host = spawn_host.clone();
     sup.spawn_port = spawn_port;
 
     if sup.check_child_status() {
-        return; // already running and listening
+        return Ok(()); // already running and listening
     }
 
     if sup.consecutive_failures >= MAX_CONSECUTIVE_RESTARTS {
@@ -556,7 +652,7 @@ pub fn ensure_contributing(
             "rpc_cluster: ggml-rpc-server reached max consecutive restarts ({}); supervision paused.",
             MAX_CONSECUTIVE_RESTARTS
         );
-        return;
+        return Ok(());
     }
 
     if let Some(last_attempt) = sup.last_spawn_attempt {
@@ -567,14 +663,14 @@ pub fn ensure_contributing(
                 "rpc_cluster: backing off ggml-rpc-server restart ({:?} remaining)",
                 backoff.saturating_sub(last_attempt.elapsed())
             );
-            return;
+            return Ok(());
         }
     }
 
     sup.last_spawn_attempt = Some(Instant::now());
     let bin = get_rpc_server_bin();
     warn_unauthenticated_rpc(
-        use_proxy,
+        frontend,
         &spawn_host,
         spawn_port,
         bind_host,
@@ -654,6 +750,8 @@ pub fn ensure_contributing(
             );
         }
     }
+
+    Ok(())
 }
 
 /// Stops this node's contributor process, if one is running. Not yet wired
@@ -670,12 +768,6 @@ pub fn stop_contributing() {
     sup.stop();
 }
 
-/// Spawns the allowlist proxy exactly once per process, the first time
-/// `ensure_contributing` sees a non-empty `allowed_peers`. Guarded by
-/// `RPC_ALLOWLIST_PROXY_STARTED` (only the caller whose `set()` call wins
-/// the race actually spawns) so the periodic respawn-supervision loop's
-/// repeated `ensure_contributing` calls don't try to rebind the public port
-/// every 30s.
 /// Validates security requirements for non-loopback RPC binds (fail closed).
 /// If `bind_ip` is non-loopback, both `rpc_shared_secret` and `rpc_allowed_peers`
 /// must be configured and non-empty.
@@ -699,6 +791,116 @@ pub fn validate_non_loopback_rpc_security(
     Ok(())
 }
 
+/// Validates the RPC TLS trust policy for a configured bind address.
+///
+/// RPC TLS is only actually terminated on non-loopback binds (see
+/// `rpc_tls::should_use_tls_proxy`), so a loopback bind keeps the lenient
+/// behavior: with an empty allowlist and/or secret the local listener may
+/// allow all (nothing is reachable from the network). On a non-loopback bind
+/// — or any hostname that isn't provably loopback, which we can't assume is
+/// local — the TLS terminator would otherwise be the only thing on the public
+/// port, so BOTH `rpc_allowed_peers` and a non-whitespace
+/// `rpc_shared_secret` are required. Returns `Err` so the caller can fail
+/// closed (no public ggml-rpc bind, no TLS terminator, no advertisement)
+/// instead of starting an unauthenticated TLS surface.
+pub fn validate_rpc_tls_policy(
+    bind_host: &str,
+    port: u16,
+    allowed_peers: &[String],
+    shared_secret: &str,
+    enable_rpc_tls: bool,
+) -> Result<(), String> {
+    if !enable_rpc_tls || is_loopback_host(bind_host) {
+        return Ok(());
+    }
+    if shared_secret.trim().is_empty() {
+        return Err(format!(
+            "RPC TLS on non-loopback bind {bind_host}:{port} requires rpc_shared_secret to be set (fail closed)."
+        ));
+    }
+    if allowed_peers.is_empty() {
+        return Err(format!(
+            "RPC TLS on non-loopback bind {bind_host}:{port} requires rpc_allowed_peers allowlist to be set (fail closed)."
+        ));
+    }
+    Ok(())
+}
+
+/// How this node fronts its public `rpc_port`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RpcFrontend {
+    /// `ggml-rpc-server` binds the public address directly (legacy plaintext
+    /// path: no allowlist proxy and no shared secret configured).
+    Direct,
+    /// Plain allowlist/admission proxy on the public port, backend on
+    /// loopback.
+    AllowlistProxy,
+    /// TLS terminator on the public port, backend on loopback. The terminator
+    /// enforces the allowlist/admission policy itself, so no separate proxy is
+    /// started.
+    TlsTerminator,
+}
+
+/// Pure decision: where `ggml-rpc-server` should bind and what should front
+/// the public port. Fails closed when RPC TLS is enabled on a non-loopback
+/// bind without both a non-empty allowlist and a non-whitespace secret — in
+/// that case `Err` means the caller must not bind the public port, start a TLS
+/// terminator, or advertise, so the node contributes nothing rather than
+/// expose an unauthenticated RPC surface.
+fn plan_rpc_frontend(
+    bind_host: &str,
+    port: u16,
+    allowed_peers: &[String],
+    shared_secret: &str,
+    enable_rpc_tls: bool,
+) -> Result<(RpcFrontend, String, u16, u16), String> {
+    let (internal_port, _auth_port) = validate_derived_ports(port)
+        .map_err(|err| format!("invalid derived ports for rpc_port {port}: {err}"))?;
+
+    // TLS is only actually terminated on non-loopback binds (see
+    // `rpc_tls::should_use_tls_proxy`), so loopback keeps the direct/proxy
+    // behavior and local dev is unchanged.
+    let tls_active = enable_rpc_tls && !is_loopback_host(bind_host);
+    if tls_active {
+        validate_rpc_tls_policy(bind_host, port, allowed_peers, shared_secret, true)?;
+        return Ok((
+            RpcFrontend::TlsTerminator,
+            "127.0.0.1".to_string(),
+            internal_port,
+            internal_port,
+        ));
+    }
+
+    let use_proxy = !allowed_peers.is_empty() || !shared_secret.trim().is_empty();
+    if use_proxy {
+        Ok((
+            RpcFrontend::AllowlistProxy,
+            "127.0.0.1".to_string(),
+            internal_port,
+            internal_port,
+        ))
+    } else {
+        Ok((
+            RpcFrontend::Direct,
+            bind_host.to_string(),
+            port,
+            internal_port,
+        ))
+    }
+}
+
+/// Spawns the plaintext allowlist/admission proxy on the public port, once
+/// per process. Only called on the non-TLS path: when RPC TLS is active the
+/// TLS terminator owns the public port and enforces the same allowlist/
+/// admission policy itself (see `rpc_tls::run_tls_proxy`), so starting a
+/// plaintext proxy alongside it would either fail to bind the shared port or
+/// bypass TLS.
+///
+/// Guarded by `RPC_ALLOWLIST_PROXY_STARTED` (only the caller whose `set()`
+/// call wins the race actually spawns) so the periodic respawn-supervision
+/// loop's repeated `ensure_contributing` calls don't try to rebind the public
+/// port every 30s. Still validates non-loopback security here (fail closed)
+/// as a defense in depth for direct callers.
 fn maybe_start_allowlist_proxy(
     bind_host: &str,
     public_port: u16,
@@ -706,16 +908,7 @@ fn maybe_start_allowlist_proxy(
     allowed_peers: &[String],
     shared_secret: &str,
     rt_handle: &Handle,
-    enable_rpc_tls: bool,
 ) {
-    // The RPC TLS terminator (see `rpc_tls`) terminates TLS on the public port
-    // and forwards decrypted traffic to the loopback `ggml-rpc-server`, so it
-    // owns the public-facing port when `enable_rpc_tls` is on. Skip the
-    // allowlist proxy in that case to avoid a bind conflict.
-    if enable_rpc_tls || RPC_ALLOWLIST_PROXY_STARTED.get().is_some() {
-        return;
-    }
-
     let public_addr_str = format!("{bind_host}:{public_port}");
     let public_addr: SocketAddr = match public_addr_str.parse::<SocketAddr>() {
         Ok(addr) => {
@@ -1220,7 +1413,7 @@ pub fn evaluate_peer(
     allow_unknown_build_id: bool,
 ) -> PeerEvaluation {
     if is_local {
-        let healthy = is_contributing_healthy();
+        let healthy = is_contributing_healthy() && rpc_contribution_blocked().is_none();
         let contribute_effective = node.rpc_port.is_some() && healthy;
         let reason = if node.rpc_port.is_some() && !healthy {
             Some("rpc child not running".to_string())
@@ -1495,6 +1688,49 @@ pub fn rpc_flag_value(peers: &[RpcPeer]) -> String {
         .map(|p| p.addr.to_string())
         .collect::<Vec<_>>()
         .join(",")
+}
+
+/// Selects the peers to route a distributed-inference load through over RPC
+/// TLS, one client proxy per peer. Peers whose proxy probe fails are excluded
+/// and the plan is rebuilt from the survivors; if every peer fails this
+/// returns `Err` rather than an empty plan, so the caller can refuse the
+/// request instead of falling back to raw plaintext (which would silently
+/// downgrade the trust model).
+///
+/// Async over a per-peer probe closure (in production: spawn and verify the
+/// local TLS client proxy). Kept free of socket logic so the exclusion/re-plan
+/// rule is unit-testable with an injected probe.
+pub async fn plan_rpc_tls_peers<F, Fut>(
+    peers: &[RpcPeer],
+    mut try_proxy: F,
+) -> Result<Vec<(RpcPeer, u16)>, String>
+where
+    F: FnMut(&RpcPeer) -> Fut,
+    Fut: std::future::Future<Output = Result<u16, String>>,
+{
+    if peers.is_empty() {
+        return Err("RPC TLS: no RPC peers to route through".to_string());
+    }
+    let mut proxied = Vec::with_capacity(peers.len());
+    for peer in peers {
+        match try_proxy(peer).await {
+            Ok(port) => proxied.push((peer.clone(), port)),
+            Err(err) => tracing::warn!(
+                "rpc_tls: excluding peer {} ({}) from the distributed-inference plan — \
+                 TLS client proxy unavailable: {err}",
+                peer.addr,
+                peer.node_id
+            ),
+        }
+    }
+    if proxied.is_empty() {
+        return Err(format!(
+            "RPC TLS: all {} peer(s) failed their TLS client proxy; refusing to route \
+             distributed inference over plaintext",
+            peers.len()
+        ));
+    }
+    Ok(proxied)
 }
 
 /// Formats the `-ts`/`--tensor-split` flag value.
@@ -1946,6 +2182,85 @@ mod tests {
     #[test]
     fn rpc_flag_value_empty_for_no_peers() {
         assert_eq!(rpc_flag_value(&[]), "");
+    }
+
+    #[tokio::test]
+    async fn plan_rpc_tls_peers_excludes_failed_peers_and_replans() {
+        let peers = vec![
+            RpcPeer {
+                node_id: "a".to_string(),
+                addr: loopback(50052),
+                vram_gb: 8.0,
+                system_memory_gb: 16.0,
+            },
+            RpcPeer {
+                node_id: "b".to_string(),
+                addr: loopback(50053),
+                vram_gb: 8.0,
+                system_memory_gb: 16.0,
+            },
+            RpcPeer {
+                node_id: "c".to_string(),
+                addr: loopback(50054),
+                vram_gb: 8.0,
+                system_memory_gb: 16.0,
+            },
+        ];
+        let plan = plan_rpc_tls_peers(&peers, |peer| {
+            let port = peer.addr.port();
+            async move {
+                if port == 50053 {
+                    Err("client proxy bind failed".to_string())
+                } else {
+                    Ok(port)
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(plan.len(), 2, "the failed peer must be excluded");
+        assert_eq!(plan[0].0.addr, peers[0].addr);
+        assert_eq!(plan[1].0.addr, peers[2].addr);
+        assert_eq!(plan[0].1, 50052);
+        assert_eq!(plan[1].1, 50054);
+    }
+
+    #[tokio::test]
+    async fn plan_rpc_tls_peers_errors_when_every_proxy_fails() {
+        let peers = vec![
+            RpcPeer {
+                node_id: "a".to_string(),
+                addr: loopback(50052),
+                vram_gb: 8.0,
+                system_memory_gb: 16.0,
+            },
+            RpcPeer {
+                node_id: "b".to_string(),
+                addr: loopback(50053),
+                vram_gb: 8.0,
+                system_memory_gb: 16.0,
+            },
+        ];
+        let err = plan_rpc_tls_peers(&peers, |peer| {
+            let addr = peer.addr;
+            async move { Err(format!("proxy failed for {addr}")) }
+        })
+        .await
+        .unwrap_err();
+        assert!(err.contains("all 2 peer(s)"), "unexpected error: {err}");
+        assert!(err.contains("refusing to route"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn plan_rpc_tls_peers_errors_with_no_peers() {
+        let err = plan_rpc_tls_peers(&[], |peer| {
+            let port = peer.addr.port();
+            async move { Ok(port) }
+        })
+        .await
+        .unwrap_err();
+        assert!(err.contains("no RPC peers"), "unexpected error: {err}");
     }
 
     // --- ip_allowed / CIDR matching ---
@@ -2471,6 +2786,79 @@ mod tests {
     fn validate_non_loopback_rpc_security_rejects_non_loopback_without_allowlist() {
         let public_ip: IpAddr = "172.16.0.10".parse().unwrap();
         assert!(validate_non_loopback_rpc_security(&public_ip, "valid_secret", &[]).is_err());
+    }
+
+    #[test]
+    fn validate_rpc_tls_policy_requires_allowlist_and_secret_on_non_loopback() {
+        let allowlist = vec!["192.168.1.0/24".to_string()];
+        // Non-loopback with TLS on: both the allowlist and a non-whitespace
+        // secret are required (fail closed).
+        assert!(validate_rpc_tls_policy("192.168.1.10", 50052, &[], "secret", true).is_err());
+        assert!(validate_rpc_tls_policy("192.168.1.10", 50052, &allowlist, "", true).is_err());
+        assert!(
+            validate_rpc_tls_policy("192.168.1.10", 50052, &allowlist, "   \t ", true).is_err()
+        );
+        assert!(validate_rpc_tls_policy("192.168.1.10", 50052, &allowlist, "secret", true).is_ok());
+        // TLS off: this policy gate doesn't apply (the legacy plaintext path
+        // keeps its own warn-only behavior for unconfigured non-loopback binds).
+        assert!(validate_rpc_tls_policy("192.168.1.10", 50052, &[], "", false).is_ok());
+        // Loopback: empty policy is allowed — nothing is reachable from the
+        // network, and TLS isn't terminated on loopback anyway.
+        assert!(validate_rpc_tls_policy("127.0.0.1", 50052, &[], "", true).is_ok());
+        assert!(validate_rpc_tls_policy("localhost", 50052, &[], "", true).is_ok());
+        // An unrecognised hostname cannot be proven loopback -> fail closed.
+        assert!(validate_rpc_tls_policy("rpc-hostname", 50052, &[], "secret", true).is_err());
+    }
+
+    #[test]
+    fn plan_rpc_frontend_tls_non_loopback_uses_internal_loopback_and_terminator() {
+        let allowlist = vec!["192.168.1.0/24".to_string()];
+        let (frontend, spawn_host, spawn_port, internal_port) =
+            plan_rpc_frontend("192.168.1.10", 50052, &allowlist, "secret", true).unwrap();
+        assert_eq!(frontend, RpcFrontend::TlsTerminator);
+        assert_eq!(spawn_host, "127.0.0.1");
+        assert_eq!(spawn_port, internal_port);
+        assert_eq!(
+            internal_port, 51052,
+            "ggml-rpc must stay on the internal loopback port"
+        );
+    }
+
+    #[test]
+    fn plan_rpc_frontend_tls_non_loopback_missing_policy_fails_closed() {
+        let allowlist = vec!["192.168.1.0/24".to_string()];
+        for (peers, secret) in [
+            (Vec::<String>::new(), "secret"),
+            (allowlist.clone(), ""),
+            (allowlist.clone(), "   \t "),
+        ] {
+            let res = plan_rpc_frontend("192.168.1.10", 50052, &peers, secret, true);
+            assert!(
+                res.is_err(),
+                "expected fail closed for allowlist={peers:?} secret={secret:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn plan_rpc_frontend_loopback_empty_policy_still_binds_public_loopback() {
+        // Preserved loopback behavior: TLS is not terminated on loopback and
+        // an empty allowlist/secret may allow all (local-only).
+        let (frontend, spawn_host, spawn_port, _) =
+            plan_rpc_frontend("127.0.0.1", 50052, &[], "", true).unwrap();
+        assert_eq!(frontend, RpcFrontend::Direct);
+        assert_eq!(spawn_host, "127.0.0.1");
+        assert_eq!(spawn_port, 50052);
+    }
+
+    #[test]
+    fn plan_rpc_frontend_non_tls_with_policy_uses_allowlist_proxy_on_loopback_backend() {
+        let allowlist = vec!["10.0.0.0/24".to_string()];
+        let (frontend, spawn_host, spawn_port, internal) =
+            plan_rpc_frontend("192.168.1.10", 50052, &allowlist, "secret", false).unwrap();
+        assert_eq!(frontend, RpcFrontend::AllowlistProxy);
+        assert_eq!(spawn_host, "127.0.0.1");
+        assert_eq!(spawn_port, internal);
     }
 
     #[test]
