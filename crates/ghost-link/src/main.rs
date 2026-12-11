@@ -7449,19 +7449,36 @@ fn start_openai_api_server(port: u16, host: &str) -> Result<()> {
                         backend.settings.rpc_shared_secret.clone(),
                         effective_ngl,
                         require_offload,
-                        backend.use_rpc_tls,
+                        backend.settings.enable_rpc_tls,
                     )
                 } else {
                     (Vec::new(), 0.0, 0.0, String::new(), -1, false, false)
                 }
             }; // <-- short-lived discovery lock dropped here, before any .await
 
-            let model_size_gb =
-                native_engine::NativeEngineClient::resolve_model_path(&selected_model)
-                    .ok()
-                    .and_then(|p| fs::metadata(p).ok())
+            let model_size_gb = {
+                let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+                if let Ok(p) = native_engine::NativeEngineClient::resolve_model_path(&selected_model) {
+                    candidates.push(p);
+                }
+                if let Ok(entries) = fs::read_dir("models") {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name();
+                        let stem = std::path::Path::new(&name)
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("");
+                        if stem.eq_ignore_ascii_case(&selected_model) {
+                            candidates.push(entry.path());
+                        }
+                    }
+                }
+                candidates
+                    .into_iter()
+                    .find_map(|p| fs::metadata(p).ok())
                     .map(|m| m.len() as f32 / (1024.0 * 1024.0 * 1024.0))
-                    .unwrap_or(0.0);
+                    .unwrap_or(0.0)
+            };
 
             let mut peers = peers;
             // Weights + KV + headroom, not weights alone. The old test was
@@ -7578,11 +7595,22 @@ fn start_openai_api_server(port: u16, host: &str) -> Result<()> {
                             // Which tensors go remote, decided by class rather than by an
                             // equal layer share. A `-ts` ratio alone puts attention, the KV
                             // cache and lm_head behind a network round trip per token.
-                            let peer_vram = peers.iter().map(|p| p.vram_gb).sum::<f32>();
+                            let peer_capacity_gb = peers
+                                .iter()
+                                .map(|p| {
+                                    if p.vram_gb > 0.0 {
+                                        p.vram_gb
+                                    } else {
+                                        // CPU-only peers contribute system RAM, matching
+                                        // compute_tensor_split's CPU_RAM_HAIRCUT (0.5).
+                                        p.system_memory_gb * 0.5
+                                    }
+                                })
+                                .sum::<f32>();
                             let plan = tensor_plan::plan_tensor_classes(
                                 local_vram,
                                 model_size_gb,
-                                peer_vram,
+                                peer_capacity_gb,
                                 tensor_plan::LatencyProfile {
                                     peer_rtt_ms: rpc_peer_rtt_ms(),
                                     local_cpu_penalty_ms: local_cpu_offload_penalty_ms(),
@@ -7598,11 +7626,11 @@ fn start_openai_api_server(port: u16, host: &str) -> Result<()> {
                             if override_value.is_empty() {
                                 tracing::info!(
                                     "rpc_cluster: no tensor class is worth placing remotely \
-                                     (local_vram={:.2} GB, model={:.2} GB, peer_vram={:.2} GB, \
+                                     (local_vram={:.2} GB, model={:.2} GB, peer_capacity={:.2} GB, \
                                      rtt={} ms) -- keeping the whole model local",
                                     local_vram,
                                     model_size_gb,
-                                    peer_vram,
+                                    peer_capacity_gb,
                                     rpc_peer_rtt_ms()
                                 );
                             } else {
@@ -7610,14 +7638,26 @@ fn start_openai_api_server(port: u16, host: &str) -> Result<()> {
                                     "rpc_cluster: routing tensor classes remotely: {override_value}"
                                 );
                             }
-                            (
-                                Some(rpc_servers_str),
-                                Some(rpc_cluster::tensor_split_flag_value(&split)),
-                                Some(override_value).filter(|s| !s.is_empty()),
-                                None,
-                                require_offload,
-                                None,
-                            )
+                            if override_value.is_empty() {
+                                let warn = if require_offload {
+                                    Some(
+                                        "no tensor class is worth placing remotely; cluster offload required"
+                                            .to_string(),
+                                    )
+                                } else {
+                                    None
+                                };
+                                (None, None, None, warn, require_offload, None)
+                            } else {
+                                (
+                                    Some(rpc_servers_str),
+                                    Some(rpc_cluster::tensor_split_flag_value(&split)),
+                                    Some(override_value),
+                                    None,
+                                    require_offload,
+                                    None,
+                                )
+                            }
                         }
                         Err(warn_msg) => {
                             tracing::warn!("Distributed offload no-op: {warn_msg}");
@@ -8465,6 +8505,7 @@ fn start_openai_api_server(port: u16, host: &str) -> Result<()> {
         // other requests. mDNS complements the UDP broadcast fallback for
         // networks (managed VLANs, cloud VPCs) that filter broadcast but
         // still carry multicast.
+        let mdns_auth_token = auth_token.clone();
         let udp_peers_fut = tokio::task::spawn_blocking(move || {
             let config = UdpDiscoveryConfig {
                 broadcast_addr,
@@ -8482,8 +8523,11 @@ fn start_openai_api_server(port: u16, host: &str) -> Result<()> {
             };
             broadcast_and_collect(&frame, &config)
         });
-        let mdns_peers_fut = tokio::task::spawn_blocking(|| {
-            ghostlink_core::mdns::discover(Duration::from_millis(1200))
+        let mdns_peers_fut = tokio::task::spawn_blocking(move || match mdns_auth_token.clone() {
+            Some(token) if !token.is_empty() => {
+                ghostlink_core::mdns::discover_verified(Duration::from_millis(1200), &token)
+            }
+            _ => ghostlink_core::mdns::discover(Duration::from_millis(1200)),
         });
 
         let (udp_result, mdns_result) = tokio::join!(udp_peers_fut, mdns_peers_fut);
@@ -12964,6 +13008,16 @@ fn start_openai_api_server(port: u16, host: &str) -> Result<()> {
                             // `start_openai_api_server`), not re-bound on a
                             // settings change.
                             current.enable_tls = v;
+                        }
+                    }
+                    "enable_rpc_tls" => {
+                        if let Some(v) = value.as_bool() {
+                            current.enable_rpc_tls = v;
+                        }
+                    }
+                    "require_cluster_offload" => {
+                        if let Some(v) = value.as_bool() {
+                            current.require_cluster_offload = v;
                         }
                     }
                     "distributed_inference" => {
