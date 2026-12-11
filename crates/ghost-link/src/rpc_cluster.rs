@@ -167,6 +167,23 @@ pub(crate) fn connection_allowed(ip_ok: bool, require_admission: bool, admitted:
     ip_ok && (!require_admission || admitted)
 }
 
+/// Pure decision for whether the allowlist proxy should require a live
+/// `rpc_shared_secret` handshake admission for an inbound connection.
+///
+/// Admission is required when a shared secret is configured AND the
+/// contributor has not opted out via the `rpc_require_admission` setting
+/// (default `true`, fail closed). The coordinator sets the setting to
+/// `false` on a contributor it orchestrates via raw `--rpc`, because
+/// llama.cpp's ggml-rpc client does not perform the HMAC handshake the
+/// auth-port admission expects; the controlled coordinator path is
+/// trusted by configuration rather than by per-connection handshake.
+/// Splitting this into a pure helper keeps it unit-testable without sockets
+/// or the process-global admissions registry (see the `connection_allowed`
+/// tests above).
+pub(crate) fn should_require_admission(shared_secret: &str, setting: bool) -> bool {
+    !shared_secret.is_empty() && setting
+}
+
 /// True when `host` denotes a loopback interface (literal `localhost` or a
 /// loopback IP literal). Shared by the TLS-policy and allowlist-proxy
 /// decisions so they agree on what "loopback" means. A hostname that is not
@@ -573,6 +590,7 @@ pub fn ensure_contributing(
     port: u16,
     allowed_peers: &[String],
     shared_secret: &str,
+    require_admission_setting: bool,
     rt_handle: &Handle,
     enable_rpc_tls: bool,
 ) -> Result<(), String> {
@@ -634,6 +652,7 @@ pub fn ensure_contributing(
             internal_port,
             allowed_peers,
             trimmed_secret,
+            require_admission_setting,
             rt_handle,
         ),
         RpcFrontend::TlsTerminator | RpcFrontend::Direct => {}
@@ -907,6 +926,7 @@ fn maybe_start_allowlist_proxy(
     internal_port: u16,
     allowed_peers: &[String],
     shared_secret: &str,
+    require_admission_setting: bool,
     rt_handle: &Handle,
 ) {
     let public_addr_str = format!("{bind_host}:{public_port}");
@@ -931,7 +951,7 @@ fn maybe_start_allowlist_proxy(
     };
     let backend_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), internal_port);
     let allowed = allowed_peers.to_vec();
-    let require_admission = !shared_secret.is_empty();
+    let require_admission = should_require_admission(shared_secret, require_admission_setting);
 
     // Only the thread whose `set()` succeeds spawns — race-free without an
     // extra Mutex, and cheap even under the (practically impossible, given
@@ -2449,6 +2469,38 @@ mod tests {
         assert!(
             !connection_allowed(false, true, true),
             "admitted but not on the allowlist \u{2014} both checks must pass"
+        );
+    }
+
+    #[test]
+    fn should_require_admission_defaults_fail_closed_and_respects_optout() {
+        // No shared secret configured -> admission is moot; must be false
+        // regardless of the setting (fail-closed only when a secret exists).
+        assert!(
+            !should_require_admission("", true),
+            "empty secret must not require admission even with the default setting"
+        );
+        assert!(
+            !should_require_admission("", false),
+            "empty secret must not require admission when explicitly off"
+        );
+        // Secret configured + default setting (true) -> admission required.
+        assert!(
+            should_require_admission("s3cret", true),
+            "configured secret with default setting must require admission"
+        );
+        // Secret configured + coordinator opt-out (false) -> admission not
+        // required for the controlled raw `--rpc` path.
+        assert!(
+            !should_require_admission("s3cret", false),
+            "configured secret with explicit opt-out must not require admission"
+        );
+        // Whitespace-only secret is non-empty; the caller trims it and treats
+        // it as unset, so this helper mirrors the trimmed-secret contract only
+        // for non-empty inputs (the caller passes the trimmed secret).
+        assert!(
+            should_require_admission("   ", true),
+            "whitespace-only is non-empty; caller trims before passing"
         );
     }
 
