@@ -379,7 +379,7 @@ target costs more than it saves, and the right pairing is model-specific.
 
 ### RPC Tensor Pinning & "RPC Only If It Does Not Fit"
 - **Fit-Local Rule**: RPC distribution is automatically bypassed if the model plus KV cache fits completely within local VRAM. Same-host or unnecessary Ethernet RPC is a performance regression. Set `GHOSTLINK_REQUIRE_CLUSTER_OFFLOAD=1` if you want to force RPC offloading regardless.
-- **Tensor Pinning (`-ot`)**: When RPC is used, Ghostlink pins latency-critical tensors locally (attention, KV cache, embeddings, output/lm_head) on the local accelerator and routes heavy FFN / MoE expert tensors to remote RPC workers via `-ot ffn=RPC,exps=RPC`. Set `GHOSTLINK_LLAMA_OVERRIDE_TENSOR` to override this tensor layout mapping.
+- **Tensor Pinning / split (`-ot` vs `-ts`)**: When RPC is used, Ghostlink pins latency-critical tensors locally (attention, KV cache, embeddings, output/lm_head) and routes heavy FFN / MoE expert tensors to remote RPC workers. **In current llama.cpp builds the RPC peer is addressable via the tensor split (`-ts`) only — `-ot ffn=RPC,exps=RPC` is rejected at startup with `unknown buffer type` (the RPC0 device is not a valid `-ot` buffer type; only CPU/Vulkan0/GPU/CUDA0/etc. are). Use `-ts` to express the split; do not use `-ot` to target the RPC peer.** Set `GHOSTLINK_LLAMA_OVERRIDE_TENSOR` to override this tensor layout mapping. See the distributed split tuning section for measured results.
 
 ## Quick verify
 
@@ -448,3 +448,91 @@ and should not be relied on. What is real: `native_engine.rs` computes a
 model-ready timeout from model size and RPC peer count
 (`compute_model_ready_timeout`), and `rpc_cluster::compute_tensor_split` weights the
 tensor split by declared capacity.
+
+## Distributed RPC split tuning (8B, coordinator + Desk-Mini)
+
+Measured end-to-end on the reference pair: coordinator `SOVEREIGN1` (Windows,
+AMD Ryzen AI 7 350 + Radeon 860M 4 GB) and contributor `Desk-Mini` (Linux,
+Alder Lake-N CPU-only, 14.9 GB). Model `Meta-Llama-3.1-8B-Instruct-IQ3_M.gguf`
+(~4.9 GB), `-c 16384 -np 1 -t 8 -fa on -b 512 -ub 128 -ctk/-ctv q8_0`,
+24-token generations, temp 0, 2-3 runs per config; decode =
+`timings.predicted_per_second` from llama.cpp. Split via `-ts` with
+`--rpc 10.0.0.29:50052` to the Desk-Mini.
+
+### Critical: `-ot` with `RPC0` is not a valid buffer type in this build
+
+The doc's earlier tensor-pinning guidance (`-ot ffn=RPC,exps=RPC`) does **not**
+work with llama.cpp's `--rpc` device: `llama-server` rejects it at startup with
+`error while handling argument "-ot": unknown buffer type`. The RPC0 device is
+addressable via `-ts`, not as an `-ot` buffer type in this build (only
+`CPU`, `Vulkan0`, `GPU`, `CUDA0`, etc. are valid `-ot` buffer types).
+**The distributed split must be expressed with `-ts` alone — do not use `-ot` to
+target the RPC peer.** The live coordinator+contributor split runs as
+`-ngl 1 -ts 3.9990,7.4307 --rpc 10.0.0.29:50052` (no `-ot`).
+
+### Sweep results (distributed 8080, `--rpc` to Desk-Mini)
+
+| config | decode tok/s | note |
+|---|---|---|
+| `-ngl 1 -ts 3.9990,7.4307` | **3.30-3.35** (3 runs, stable) | **best / sweet spot** |
+| `-ngl 1 -ts 2.0,9.0` (more local) | 3.40 | within noise |
+| `-ngl 1 -ts 6.0,5.0` (more RPC) | ~3.6 avg (4.04/3.20) | within noise |
+| `-ngl 60 -ts 3.9990,7.4307` | 2.89 | worse — higher `-ngl` on the distributed regresses |
+| `-ngl 999` | — | crashes during load (4 GB Vulkan VRAM + split; log stops at "loading model", process gone) |
+| `-ot ffn/exps=RPC0[...]` (old) | 0.85 | invalid (`unknown buffer type`); and even where it parsed it pinned everything to the slow CPU peer |
+
+The lever is **`-ngl`, not `-ts`**: keep `-ngl` low (1). All `-ngl 1` configs
+land ~3.2-3.6 tok/s (noise); `-ngl 60` regresses to 2.89 and `-ngl 999` won't
+load. The `-ts` ratio is not the lever (all within noise). The `-ot`-based tensor
+pinning is not viable in this build.
+
+### Local single-machine ceiling (8081, no `--rpc`)
+
+| `-ngl` | decode tok/s |
+|---|---|
+| 1 | 6.7 |
+| 60 | 15.65 |
+| 999 | 15.56 (GPU saturates ~60) |
+
+The local host alone (`-ngl 60`/`999`, no RPC) is **~15.6 tok/s, ~4.7x the
+distributed split**. The Desk-Mini CPU RPC split is throughput-limiting (~3.35):
+the peer is CPU-only and the RPC wire adds overhead, so the distributed split
+does not beat the local GPU on this hardware. For true distributed load across
+both machines, `-ngl 1 -ts 3.9990,7.4307 --rpc` is the tuned sweet spot
+(~3.35 tok/s); for max throughput, the local `-ngl 60`/`999` (~15.6) wins.
+
+### What this does NOT establish / caveats
+
+- The ~4.7x distributed-vs-local gap is attributed to the CPU-only Desk-Mini plus the RPC wire overhead, but was not isolated with a coord-only-only or Desk-Mini-only control beyond the local-8081 baseline; the Desk-Mini's own standalone throughput was not separately measured in this sweep.
+- `-ngl 999` crashing is observed on the **distributed** (4 GB Vulkan VRAM +
+  split); the **local** `-ngl 999` loads (spills to system RAM) — the crash is
+  specific to the distributed split, not a general `-ngl 999` limitation.
+- The `-ot RPC0` "invalid buffer type" is specific to this llama.cpp build
+  (11577 / `cbe28bb3c`); other builds may accept RPC device names in `-ot` —
+  re-check the buffer-type list (`llama-server --help`) after any llama.cpp bump.
+- The sweep used a manual per-node start + bench (the automated `sweep.sh`
+  background approach was flaky — `&`-child/wait-load races and an undefined
+  `--rpc` value produced spurious `LOAD_FAILED`; the numbers above are from the
+  verified manual runs).
+- Numbers are decode throughput at 24 tokens / temp 0 on the reference pair;
+  prefill (`prompt_per_second`) is split-dominated and varies (3-140 tok/s by
+  config) — report decode and prefill separately.
+
+### Reproduce (verified manual pattern)
+
+Start the server in the background, wait for `/v1/models` to return the model,
+then bench (`POST /v1/chat/completions`, `max_tokens 24`, `temperature 0`) and
+read `timings.predicted_per_second` / `prompt_per_second` and `usage`:
+
+```bash
+# distributed sweet spot (8080)
+llama-server -m models/Meta-Llama-3.1-8B-Instruct-IQ3_M.gguf \
+  --host 127.0.0.1 --port 8080 -c 16384 -np 1 -t 8 -fa on -b 512 -ub 128 \
+  -ctk q8_0 -ctv q8_0 -ngl 1 -ts 3.9990,7.4307 \
+  --rpc 10.0.0.29:50052
+
+# local ceiling (8081, no --rpc)
+llama-server -m models/Meta-Llama-3.1-8B-Instruct-IQ3_M.gguf \
+  --host 127.0.0.1 --port 8081 -c 16384 -np 1 -t 8 -fa on -b 512 -ub 128 \
+  -ctk q8_0 -ctv q8_0 -ngl 60
+```

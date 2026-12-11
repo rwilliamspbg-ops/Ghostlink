@@ -13476,7 +13476,28 @@ fn start_openai_api_server(port: u16, host: &str) -> Result<()> {
     // replacement — some networks (managed VLANs, cloud VPCs) filter
     // broadcast traffic but still carry multicast. Best-effort: logged and
     // otherwise ignored on failure, same as the UDP listener thread.
-    ghostlink_core::mdns::ensure_advertised(&advertised_node, port);
+    // Sign the mDNS advertisement with the shared discovery token when one is
+    // configured so discover_verified can validate peers (and ourselves);
+    // unsigned fallback only when no token is set.
+    let mdns_token = {
+        let t = settings.discovery_auth_token.trim();
+        if t.is_empty() {
+            std::env::var("GHOSTLINK_DISCOVERY_AUTH_TOKEN")
+                .ok()
+                .filter(|t| !t.trim().is_empty())
+        } else {
+            Some(settings.discovery_auth_token.clone())
+        }
+    };
+    match mdns_token {
+        Some(token) => {
+            let _ =
+                ghostlink_core::mdns::ensure_advertised_verified(&advertised_node, port, &token);
+        }
+        None => {
+            ghostlink_core::mdns::ensure_advertised(&advertised_node, port);
+        }
+    }
 
     let cluster_for_broadcast = Arc::clone(&cluster);
     let node_for_broadcast = advertised_node.clone();

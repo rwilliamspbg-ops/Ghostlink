@@ -50,6 +50,7 @@ dirs-next = "2"
 # mDNS peer discovery — alternative to UDP broadcast for networks (VLANs,
 # cloud VPCs) that filter broadcast traffic but still carry multicast.
 mdns-sd = "0.20"
+get_if_addrs = "0.5.3"
 
 [target.'cfg(windows)'.dependencies]
 # P/E-core (hybrid CPU) detection via GetLogicalProcessorInformationEx.
