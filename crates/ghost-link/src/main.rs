@@ -2243,6 +2243,15 @@ struct RuntimeSettings {
     /// deserialize.
     #[serde(default)]
     rpc_shared_secret: String,
+    /// Require a live `rpc_shared_secret` handshake admission before splicing
+    /// an RPC allowlist-proxy connection to the internal ggml-rpc-server
+    /// loopback port. Defaulted to `true` (fail closed). The coordinator may
+    /// set this to `false` on a contributor it orchestrates via raw `--rpc`
+    /// (llama.cpp's ggml-rpc client does not perform the HMAC handshake), so
+    /// the allowlist proxy does not demand admission for that controlled path.
+    /// See `should_require_admission` in `rpc_cluster.rs`.
+    #[serde(default = "default_true")]
+    rpc_require_admission: bool,
     /// Admit RPC peers without a verifiable llama.cpp build fingerprint.
     /// Disabled by default because missing fingerprints prevent mismatch checks.
     #[serde(default)]
@@ -2446,6 +2455,7 @@ impl Default for RuntimeSettings {
             rpc_port: default_rpc_port(),
             rpc_allowed_peers: Vec::new(),
             rpc_shared_secret: String::new(),
+            rpc_require_admission: true,
             rpc_allow_unknown_build_id: false,
             require_cluster_offload: false,
             ngl_auto: true,
@@ -13070,6 +13080,18 @@ fn start_openai_api_server(port: u16, host: &str) -> Result<()> {
                             current.rpc_shared_secret = s.to_string();
                         }
                     }
+                    "rpc_require_admission" => {
+                        if let Some(enabled) = value.as_bool() {
+                            // Same next-restart caveat as rpc_allowed_peers/
+                            // rpc_shared_secret: the allowlist proxy (if any)
+                            // is only stood up once, at startup, in
+                            // `rpc_cluster::ensure_contributing`, and captures
+                            // the admission requirement then. The coordinator
+                            // must restart the contributor after changing this
+                            // before issuing a raw `--rpc` load.
+                            current.rpc_require_admission = enabled;
+                        }
+                    }
                     "rpc_allow_unknown_build_id" => {
                         if let Some(enabled) = value.as_bool() {
                             current.rpc_allow_unknown_build_id = enabled;
@@ -13355,6 +13377,7 @@ fn start_openai_api_server(port: u16, host: &str) -> Result<()> {
             settings.rpc_port,
             &settings.rpc_allowed_peers,
             &settings.rpc_shared_secret,
+            settings.rpc_require_admission,
             &rt_handle,
             settings.enable_rpc_tls,
         ) {
@@ -13396,6 +13419,7 @@ fn start_openai_api_server(port: u16, host: &str) -> Result<()> {
                     contribute_port,
                     &contribute_allowed_peers,
                     &contribute_shared_secret,
+                    settings.rpc_require_admission,
                     &contribute_rt_handle,
                     settings.enable_rpc_tls,
                 ) {
