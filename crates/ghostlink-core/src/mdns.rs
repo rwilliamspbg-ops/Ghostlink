@@ -1011,7 +1011,7 @@ mod tests {
             50052,
             "secret",
             current_unix_timestamp_secs(),
-            0x0123_4567_89ab_cdef_0123_4567_89ab_cdef,
+            random_nonce(),
         );
         let addr = SocketAddr::new(ipv4(192, 168, 1, 10), 50052);
 
@@ -1037,7 +1037,7 @@ mod tests {
             50052,
             "secret",
             current_unix_timestamp_secs(),
-            0xfeed_face_dead_beef_0123_4567_89ab_cdef,
+            random_nonce(),
         );
         let addr = SocketAddr::new(addr_ip, 50052);
 
@@ -1055,7 +1055,7 @@ mod tests {
             50052,
             "secret",
             current_unix_timestamp_secs(),
-            0x1122_3344_5566_7788_99aa_bbcc_ddee_ff00,
+            random_nonce(),
         );
 
         // Either signed address must verify when it is the one reached.
@@ -1109,7 +1109,7 @@ mod tests {
             50052,
             "secret",
             current_unix_timestamp_secs(),
-            0x1111_2222_3333_4444_5555_6666_7777_8888,
+            random_nonce(),
         );
         let rogue_addr = SocketAddr::new(ipv4(192, 168, 1, 99), 50052);
 
@@ -1131,7 +1131,7 @@ mod tests {
             50052,
             "secret",
             current_unix_timestamp_secs(),
-            0x5566_7788_99aa_bbcc_ddee_ff00_1122_3344,
+            random_nonce(),
         );
         // Swap the advertised VRAM for a larger one without re-signing.
         match props.iter_mut().find(|(k, _)| k == "vram_gb") {
@@ -1162,7 +1162,7 @@ mod tests {
             50052,
             "secret",
             current_unix_timestamp_secs(),
-            0x0a0b_0c0d_0e0f_1011_1213_1415_1617_1819,
+            random_nonce(),
         );
         // Attacker swaps in their own address but keeps the original MAC.
         match props.iter_mut().find(|(k, _)| k == MDNS_ADDRS_KEY) {
@@ -1193,7 +1193,7 @@ mod tests {
             50052,
             "correct-token",
             current_unix_timestamp_secs(),
-            0x0f0e_0d0c_0b0a_0908_0706_0504_0302_0100,
+            random_nonce(),
         );
 
         assert!(
@@ -1221,7 +1221,7 @@ mod tests {
             50052,
             "secret",
             now - MDNS_AUTH_MAX_AGE_SECS - 1,
-            0x1010_1010_1010_1010_1010_1010_1010_1010,
+            random_nonce(),
         );
         assert!(
             matches!(
@@ -1242,7 +1242,7 @@ mod tests {
             50052,
             "secret",
             now + MDNS_AUTH_MAX_FUTURE_SKEW_SECS + 1,
-            0x2020_2020_2020_2020_2020_2020_2020_2020,
+            random_nonce(),
         );
         assert!(
             matches!(
@@ -1267,7 +1267,7 @@ mod tests {
             50052,
             "secret",
             current_unix_timestamp_secs() - MDNS_AUTH_MAX_AGE_SECS + 1,
-            0x3030_3030_3030_3030_3030_3030_3030_3030,
+            random_nonce(),
         );
         assert!(
             verify_mdns_record(
@@ -1290,7 +1290,7 @@ mod tests {
             50052,
             "secret",
             current_unix_timestamp_secs(),
-            0x4040_4040_4040_4040_4040_4040_4040_4040,
+            random_nonce(),
         );
         props.push(("extra".to_string(), "untrusted".to_string()));
 
@@ -1317,7 +1317,7 @@ mod tests {
             50052,
             "secret",
             current_unix_timestamp_secs(),
-            0x5152_5354_5556_5758_595a_5b5c_5d5e_5f60,
+            random_nonce(),
         );
         if let Some((_, value)) = props.iter_mut().find(|(k, _)| k == MDNS_AUTH_KEY) {
             let mut parts = value.splitn(3, '|');
@@ -1372,7 +1372,7 @@ mod tests {
             50052,
             "secret",
             current_unix_timestamp_secs(),
-            0x6162_6364_6566_6061_6263_6465_6660_6162,
+            random_nonce(),
         );
         if let Some((_, value)) = truncated_auth.iter_mut().find(|(k, _)| k == MDNS_AUTH_KEY) {
             value.truncate(value.len() - 4);
@@ -1394,7 +1394,7 @@ mod tests {
             50052,
             "secret",
             current_unix_timestamp_secs(),
-            0x7172_7374_7576_7778_797a_7b7c_7d7e_7f80,
+            random_nonce(),
         );
         no_addrs.retain(|(key, _)| key != MDNS_ADDRS_KEY);
         assert!(
@@ -1414,7 +1414,7 @@ mod tests {
             "secret",
             &malformed_addrs,
             current_unix_timestamp_secs(),
-            0x8283_8485_8687_8889_8a8b_8c8d_8e8f_9091,
+            random_nonce(),
         )
         .expect("build auth over malformed addrs");
         malformed_addrs.push((MDNS_AUTH_KEY.to_string(), auth));
@@ -1436,7 +1436,7 @@ mod tests {
             50052,
             "secret",
             current_unix_timestamp_secs(),
-            0x8182_8384_8586_8788_898a_8b8c_8d8e_8f90,
+            random_nonce(),
         );
 
         assert!(
@@ -1468,7 +1468,7 @@ mod tests {
             50052,
             "secret",
             current_unix_timestamp_secs(),
-            0x9192_9394_9596_9798_999a_9b9c_9d9e_9f00,
+            random_nonce(),
         );
 
         let auth = props
@@ -1505,7 +1505,7 @@ mod tests {
             50052,
             "secret",
             current_unix_timestamp_secs(),
-            0xaaaaaaaa_aaaaaaaa_aaaaaaaa_aaaaaaaa,
+            random_nonce(),
         );
 
         let decoded = node_from_txt_lookup(lookup_from(&props)).expect("legacy decode");

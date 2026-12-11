@@ -1190,7 +1190,7 @@ mod auth_hardening_tests {
             &frame("node-stale"),
             "secret",
             now - DISCOVERY_AUTH_MAX_SKEW_SECS - 1,
-            0x1111_2222_3333_4444_5555_6666_7777_8888,
+            random_nonce(),
         );
         assert!(matches!(
             decode_datagram(&stale, Some("secret")),
@@ -1201,7 +1201,7 @@ mod auth_hardening_tests {
             &frame("node-future"),
             "secret",
             now + DISCOVERY_AUTH_MAX_SKEW_SECS + 1,
-            0x9999_8888_7777_6666_5555_4444_3333_2222,
+            random_nonce(),
         );
         assert!(matches!(
             decode_datagram(&future, Some("secret")),
@@ -1215,7 +1215,7 @@ mod auth_hardening_tests {
             &frame("node-boundary"),
             "secret",
             now - DISCOVERY_AUTH_MAX_SKEW_SECS,
-            0x0000_0000_0000_0000_0000_0000_0000_0001,
+            random_nonce(),
         );
         assert!(decode_datagram(&boundary, Some("secret")).is_ok());
     }
@@ -1270,7 +1270,7 @@ mod auth_hardening_tests {
         // cache with forged nonces). With MAC-first ordering, a forged
         // datagram must leave the cache clean so the legitimate datagram
         // carrying the same nonce still verifies.
-        let nonce = 0x0123_4567_89ab_cdef_0123_4567_89ab_cdefu128;
+        let nonce = random_nonce();
         let now = current_unix_timestamp_secs();
 
         let mut forged = encode_datagram_with_auth(&frame("node-forged"), "secret", now, nonce);

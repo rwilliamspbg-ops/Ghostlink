@@ -2835,7 +2835,8 @@ mod tests {
             let res = plan_rpc_frontend("192.168.1.10", 50052, &peers, secret, true);
             assert!(
                 res.is_err(),
-                "expected fail closed for allowlist={peers:?} secret={secret:?}"
+                "expected fail closed for allowlist={peers:?} secret_len={}",
+                secret.len()
             );
         }
     }
