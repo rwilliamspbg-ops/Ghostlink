@@ -24,6 +24,12 @@ Route workloads across CPU, GPU, and NPU resources with explicit scheduling, har
 
 ---
 
+## Follow along
+
+🎙️ **Deep Dive of rwilliamspbg-ops** — deep dives into private infrastructure, plus *Security This Morning*, a daily briefing: headlines vs. what to actually do. Listen on [Spotify](https://open.spotify.com/show/5MrRgJoWqfOj3p68hIglo6) or [Spreaker](https://www.spreaker.com/show/7123568). Follow along on [Bluesky](https://bsky.app/profile/sovereignmohawk.bsky.social) and [X](https://x.com/RyanWill98382).
+
+---
+
 ## Demo
 
 **Install → load a model → chat**, end to end, running [Llama 3.2 1B](https://huggingface.co/meta-llama/Llama-3.2-1B-Instruct) locally through Ghostlink Studio's native llama.cpp backend.
