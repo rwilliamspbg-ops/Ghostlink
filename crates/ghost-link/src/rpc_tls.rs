@@ -11,19 +11,24 @@
 //! `ggml-rpc-server` over plaintext loopback. The coordinator connects to
 //! the contributor's TLS port instead of the raw ggml-rpc port.
 //!
+//! The TLS terminator enforces the same trust policy as the plaintext
+//! allowlist proxy: after the TLS handshake it rejects any peer whose IP is
+//! not in `rpc_allowed_peers` and, when a shared secret is configured, any
+//! peer that does not hold a live `rpc_shared_secret` admission. The
+//! contributor wires it up from `rpc_cluster::ensure_contributing` (backend
+//! on loopback, terminator on the public port) and `main.rs` (terminator
+//! ownership of the public port).
+//!
 //! The TLS termination reuses the same `aws-lc-rs` crypto provider with
 //! ML-KEM-768 hybrid key exchange preference as the HTTP API's TLS (see
 //! `tls.rs`), and the same self-signed cert generation via `rcgen`.
 
-// The module is new and not yet wired into the application entry points.
-// The public API (run_tls_proxy, connect_rpc_tls, etc.) will be integrated
-// into rpc_cluster.rs in a follow-up change.
-
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsConnector;
 
@@ -39,16 +44,7 @@ pub fn should_use_tls_proxy(enable_tls: bool, bind_host: &str) -> bool {
     if !enable_tls {
         return false;
     }
-    !is_loopback_host(bind_host)
-}
-
-fn is_loopback_host(host: &str) -> bool {
-    if host.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-    host.parse::<std::net::IpAddr>()
-        .map(|ip| ip.is_loopback())
-        .unwrap_or(false)
+    !crate::rpc_cluster::is_loopback_host(bind_host)
 }
 
 /// Generates a self-signed cert+key pair if they don't already exist.
@@ -122,13 +118,22 @@ fn pem_to_der(pem: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 /// Runs the RPC TLS proxy. Accepts TLS connections on `listener`, decrypts
-/// them, and forwards the plaintext to `backend_addr` (the local
-/// ggml-rpc-server). Returns only on a bind failure.
+/// them, enforces the allowlist/admission policy, and forwards the plaintext
+/// to `backend_addr` (the local `ggml-rpc-server`). Returns only on a bind
+/// failure.
+///
+/// `allowed_peers` is the contributor's `rpc_allowed_peers` and
+/// `require_admission` is true when a `rpc_shared_secret` is configured. The
+/// policy is applied after the TLS handshake, so a rejected peer is closed
+/// before any ggml-rpc bytes cross — same rule as the plaintext allowlist
+/// proxy (`connection_allowed` + `is_admitted`).
 pub async fn run_tls_proxy(
     listener: TcpListener,
     cert_path: PathBuf,
     key_path: PathBuf,
     backend_addr: SocketAddr,
+    allowed_peers: Vec<String>,
+    require_admission: bool,
 ) {
     let server_config = match build_tls_server_config(&cert_path, &key_path) {
         Ok(config) => Arc::new(config),
@@ -139,6 +144,10 @@ pub async fn run_tls_proxy(
     };
 
     let acceptor = tokio_rustls::TlsAcceptor::from(server_config);
+
+    // Share the allowlist across per-connection tasks without cloning it per
+    // connection (the spawned task needs its own owned copy for `async move`).
+    let allowed_peers = Arc::new(allowed_peers);
 
     tracing::info!(
         "rpc_tls: TLS proxy listening on {}, forwarding to backend {}",
@@ -158,6 +167,7 @@ pub async fn run_tls_proxy(
             }
         };
         let acceptor = acceptor.clone();
+        let allowed_peers_conn = Arc::clone(&allowed_peers);
 
         tokio::spawn(async move {
             // The TLS acceptor itself rejects plaintext connections during
@@ -168,6 +178,28 @@ pub async fn run_tls_proxy(
                     return;
                 }
             };
+
+            // Enforce the contributor's RPC trust policy after the TLS
+            // handshake: the peer IP must be allowlisted and, when a shared
+            // secret is configured, hold a live rpc_shared_secret admission.
+            // Rejected connections are dropped before any ggml-rpc bytes are
+            // forwarded (the TLS acceptor already rejected plaintext).
+            let ip_ok = crate::rpc_cluster::ip_allowed(&peer_addr.ip(), &allowed_peers_conn);
+            let admitted = crate::rpc_cluster::is_admitted(&peer_addr.ip());
+            if !crate::rpc_cluster::connection_allowed(ip_ok, require_admission, admitted) {
+                tracing::warn!(
+                    "rpc_tls: rejecting connection from {} — {}",
+                    peer_addr.ip(),
+                    if !ip_ok {
+                        "not in rpc_allowed_peers"
+                    } else if require_admission {
+                        "no live rpc_shared_secret admission for this source IP"
+                    } else {
+                        "not permitted by the RPC TLS policy"
+                    }
+                );
+                return;
+            }
 
             // Connect to backend
             let mut backend = match TcpStream::connect(backend_addr).await {
@@ -301,6 +333,20 @@ pub async fn run_client_proxy(listener: TcpListener, contributor_addr: SocketAdd
 /// Binds a local plaintext listener on 127.0.0.1:0 and spawns a client proxy
 /// to `contributor_addr`, returning the assigned local port. The caller passes
 /// that port to `llama-server --rpc`.
+///
+/// The proxy is verified with one plaintext connection through it before
+/// returning: the local client proxy terminates TLS upstream, so a contributor
+/// that isn't serving TLS, or whose allowlist/admission policy rejects this
+/// coordinator, is returned as `Err` (the connection closes immediately) so
+/// the coordinator can exclude that peer and re-plan instead of routing a
+/// model load through a proxy that would fail at load time (or, worse,
+/// silently fall back to plaintext). On verification failure the proxy task
+/// is aborted and its listener closed, so a failed peer doesn't leak a
+/// listener.
+///
+/// Verification treats an immediate close as a policy rejection (the
+/// terminator closes rejected connections there) and silence as an accepted,
+/// idle backend connection — see `TLS_PROBE_ACCEPT_TIMEOUT`.
 pub async fn spawn_client_proxy(contributor_addr: SocketAddr) -> Result<u16, String> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -309,15 +355,61 @@ pub async fn spawn_client_proxy(contributor_addr: SocketAddr) -> Result<u16, Str
         .local_addr()
         .map_err(|e| format!("local addr: {e}"))?
         .port();
-    tokio::spawn(async move {
-        run_client_proxy(listener, contributor_addr).await;
-    });
-    Ok(port)
+    let proxy = tokio::spawn(async move { run_client_proxy(listener, contributor_addr).await });
+
+    match probe_client_proxy(port, contributor_addr).await {
+        Ok(()) => Ok(port),
+        Err(err) => {
+            proxy.abort();
+            let _ = proxy.await;
+            Err(err)
+        }
+    }
+}
+
+/// How long the client-proxy probe waits for an accepted upstream connection
+/// to stay open. The local client proxy terminates TLS upstream and rejects
+/// unauthorized peers by closing; an accepted peer splices through to
+/// `ggml-rpc-server`, which sends nothing until it receives a request — so
+/// silence within this window means accepted, and an early close means
+/// rejected (or the backend is down, which fails closed the same way).
+const TLS_PROBE_ACCEPT_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Opens one plaintext connection through the client proxy on `port` to
+/// `contributor_addr`, then waits out the accept window and closes it.
+/// Returns `Ok(())` only if the contributor did not immediately close the
+/// connection (a policy rejection). The local client proxy is the TLS
+/// terminator here: it connects to the contributor over TLS as soon as the
+/// local connection arrives, so the probe must speak plaintext to it (a TLS
+/// client would be misinterpreted as ggml-rpc bytes by the proxy's upstream
+/// leg).
+async fn probe_client_proxy(port: u16, contributor_addr: SocketAddr) -> Result<(), String> {
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+        .await
+        .map_err(|e| format!("connect to client proxy on port {port}: {e}"))?;
+
+    let mut buf = [0u8; 1];
+    match tokio::time::timeout(TLS_PROBE_ACCEPT_TIMEOUT, stream.read(&mut buf)).await {
+        // Silence within the window: the upstream TLS handshake was accepted
+        // and the backend is idle.
+        Err(_) => Ok(()),
+        // EOF/reset right away: the terminator rejected this peer (or the
+        // backend is unavailable) — fail closed.
+        Ok(Ok(0)) | Ok(Err(_)) => Err(format!(
+            "client proxy to {contributor_addr} closed immediately after connecting \
+             (policy rejection or backend unavailable)"
+        )),
+        Ok(Ok(_)) => Err(format!(
+            "client proxy to {contributor_addr} returned unexpected data during probe"
+        )),
+    }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::AsyncReadExt;
+    use std::net::IpAddr;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
     fn tls_proxy_decision_requires_enable_flag_and_non_loopback() {
@@ -410,28 +502,37 @@ mod tests {
                 cert_path_clone,
                 key_path_clone,
                 backend_addr_clone,
+                vec!["127.0.0.1".to_string()],
+                false,
             )
             .await
         });
 
-        // Test 1: Plaintext connection should be rejected.
+        // Test 1: Plaintext connection should be rejected — the TLS acceptor
+        // must close it (EOF/reset or a rejected-handshake alert) rather than
+        // leave it open or complete a handshake.
         let mut plaintext_stream = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
         let _ = plaintext_stream.write_all(b"hello").await;
         let mut buf = [0u8; 1024];
-        let result = tokio::time::timeout(
+        let rejected = match tokio::time::timeout(
             std::time::Duration::from_secs(3),
             plaintext_stream.read(&mut buf),
         )
-        .await;
-        match result {
-            Ok(Ok(0)) => {} // connection closed — rejected
+        .await
+        {
+            Ok(Ok(0)) => true, // connection closed — rejected
             Ok(Ok(_)) => {
-                // Received a TLS alert — now verify the connection is closed
-                let _ = plaintext_stream.read(&mut buf).await;
+                // A TLS alert/error record means the handshake was rejected;
+                // confirm the peer then closes.
+                matches!(plaintext_stream.read(&mut buf).await, Ok(0) | Err(_))
             }
-            Ok(Err(_)) => {} // connection reset — rejected
-            Err(_) => {}     // timeout — also acceptable (connection dropped)
-        }
+            Ok(Err(_)) => true, // connection reset — rejected
+            Err(_) => false,    // timeout — not rejected
+        };
+        assert!(
+            rejected,
+            "plaintext connection to the TLS terminator was not rejected"
+        );
 
         // Test 2: TLS connection should work
         let tls_config = build_tls_client_config(&cert_path);
@@ -454,5 +555,241 @@ mod tests {
         let _ = std::fs::remove_file(&cert_path);
         let _ = std::fs::remove_file(&key_path);
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    // --- policy enforcement (positive and negative) ---
+
+    /// Echo TCP backend standing in for the loopback ggml-rpc-server.
+    async fn spawn_echo_backend() -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = match listener.accept().await {
+                    Ok(p) => p,
+                    Err(_) => break,
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if sock.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    struct TlsFixture {
+        proxy_addr: SocketAddr,
+        cert_path: PathBuf,
+        dir: PathBuf,
+    }
+
+    static TLS_FIXTURE_COUNTER: AtomicU32 = AtomicU32::new(0);
+
+    /// Starts a TLS terminator with the given allowlist/admission policy in
+    /// front of an echo backend, on an ephemeral loopback port.
+    async fn spawn_tls_fixture(allowed_peers: Vec<String>, require_admission: bool) -> TlsFixture {
+        crate::tls::ensure_crypto_provider_installed();
+        let dir = std::env::temp_dir().join(format!(
+            "rpc-tls-fixture-{}-{}",
+            std::process::id(),
+            TLS_FIXTURE_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let cert_path = dir.join("cert.pem");
+        let key_path = dir.join("key.pem");
+        generate_self_signed_cert(&cert_path, &key_path, vec!["localhost".to_string()])
+            .expect("cert generation should succeed");
+
+        let backend_addr = spawn_echo_backend().await;
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let cert_for_proxy = cert_path.clone();
+        let key_for_proxy = key_path.clone();
+        tokio::spawn(async move {
+            run_tls_proxy(
+                proxy_listener,
+                cert_for_proxy,
+                key_for_proxy,
+                backend_addr,
+                allowed_peers,
+                require_admission,
+            )
+            .await
+        });
+
+        TlsFixture {
+            proxy_addr,
+            cert_path,
+            dir,
+        }
+    }
+
+    impl TlsFixture {
+        async fn cleanup(&self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// Opens a TLS connection to the fixture terminator (client trusts the
+    /// fixture self-signed cert).
+    async fn tls_connect(fixture: &TlsFixture) -> tokio_rustls::client::TlsStream<TcpStream> {
+        let config = build_tls_client_config(&fixture.cert_path);
+        let tcp = TcpStream::connect(fixture.proxy_addr).await.unwrap();
+        let connector = TlsConnector::from(Arc::new(config));
+        let domain = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        connector.connect(domain, tcp).await.expect("TLS handshake")
+    }
+
+    /// Reads one byte with a short timeout, reporting whether the peer closed
+    /// (rejected) vs. stayed open (accepted/idle).
+    async fn peer_closed_within(stream: &mut tokio_rustls::client::TlsStream<TcpStream>) -> bool {
+        let mut buf = [0u8; 1];
+        match tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf)).await {
+            Ok(Ok(0)) => true,
+            Ok(Ok(_)) => false,
+            Ok(Err(_)) => true,
+            Err(_) => false,
+        }
+    }
+
+    #[tokio::test]
+    async fn tls_proxy_accepts_allowed_peer_and_forwards() {
+        let fixture = spawn_tls_fixture(vec!["127.0.0.1".to_string()], false).await;
+        let mut stream = tls_connect(&fixture).await;
+        stream.write_all(b"allowed").await.unwrap();
+        let mut buf = [0u8; 7];
+        stream.read_exact(&mut buf).await.unwrap();
+        assert_eq!(
+            &buf, b"allowed",
+            "allowlisted peer's traffic must be forwarded"
+        );
+        fixture.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn tls_proxy_rejects_peer_outside_allowlist() {
+        let fixture = spawn_tls_fixture(vec!["10.0.0.1".to_string()], false).await;
+        // The loopback peer is deliberately not in the allowlist; the
+        // terminator must close it right after the TLS handshake.
+        let mut stream = tls_connect(&fixture).await;
+        assert!(
+            peer_closed_within(&mut stream).await,
+            "TLS peer outside rpc_allowed_peers was not rejected"
+        );
+        fixture.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn tls_proxy_admission_policy_uses_live_admission_for_unique_ips() {
+        // The admissions registry is process-global, so use dedicated
+        // documentation IPs that no other test admits (127.0.0.1 is shared by
+        // the loopback proxy tests) — this keeps the accept/reject decisions
+        // deterministic while still exercising the real
+        // is_admitted/admissions_registry path the terminator uses.
+        let admitted_ip: IpAddr = "198.51.100.10".parse().unwrap();
+        let unadmitted_ip: IpAddr = "198.51.100.11".parse().unwrap();
+        crate::rpc_cluster::admit_peer(admitted_ip);
+
+        assert!(
+            crate::rpc_cluster::connection_allowed(
+                true,
+                true,
+                crate::rpc_cluster::is_admitted(&admitted_ip)
+            ),
+            "allowlisted peer with a live admission must pass the TLS policy"
+        );
+        assert!(
+            !crate::rpc_cluster::connection_allowed(
+                true,
+                true,
+                crate::rpc_cluster::is_admitted(&unadmitted_ip)
+            ),
+            "allowlisted peer without a live admission must be rejected"
+        );
+        // The allowlist still gates even when an admission exists.
+        assert!(
+            !crate::rpc_cluster::connection_allowed(
+                false,
+                true,
+                crate::rpc_cluster::is_admitted(&admitted_ip)
+            ),
+            "an admitted but non-allowlisted peer must still be rejected"
+        );
+        // Without a secret, allowlisting alone is sufficient.
+        assert!(
+            crate::rpc_cluster::connection_allowed(
+                true,
+                false,
+                crate::rpc_cluster::is_admitted(&unadmitted_ip)
+            ),
+            "without a secret, allowlisting alone must be sufficient"
+        );
+    }
+
+    #[tokio::test]
+    async fn spawn_client_proxy_rejects_unauthorized_contributor() {
+        let fixture = spawn_tls_fixture(vec!["10.0.0.1".to_string()], false).await;
+        let result = spawn_client_proxy(fixture.proxy_addr).await;
+        assert!(
+            result.is_err(),
+            "unauthorized contributor must fail the verified client-proxy probe, got {result:?}"
+        );
+        fixture.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn spawn_client_proxy_succeeds_for_authorized_contributor() {
+        let fixture = spawn_tls_fixture(vec!["127.0.0.1".to_string()], false).await;
+        let port = spawn_client_proxy(fixture.proxy_addr)
+            .await
+            .expect("authorized contributor should verify");
+
+        // Prove the local client proxy actually forwards through to the
+        // contributor's backend, not just that the probe connected.
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+            .await
+            .unwrap();
+        stream.write_all(b"ping").await.unwrap();
+        let mut buf = [0u8; 4];
+        stream.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping");
+        fixture.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn spawn_client_proxy_rejects_plaintext_contributor() {
+        // A contributor that only speaks raw TCP must not be proxied as if it
+        // were TLS: the probe's handshake must fail and the caller must get
+        // Err (so the coordinator excludes the peer instead of downgrading).
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = match listener.accept().await {
+                    Ok(p) => p,
+                    Err(_) => break,
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                });
+            }
+        });
+
+        let result = spawn_client_proxy(addr).await;
+        assert!(
+            result.is_err(),
+            "plaintext contributor must not be accepted by the TLS client proxy, got {result:?}"
+        );
     }
 }

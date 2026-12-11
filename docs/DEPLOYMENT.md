@@ -156,7 +156,9 @@ Before deploying Ghostlink across a multi-host LAN for production or team worklo
 - [ ] **Configure Shared Secret (`rpc_shared_secret`)**: Set `rpc_shared_secret` in `ghostlink.toml` (or `GHOSTLINK_RPC_SHARED_SECRET` environment variable) identically across all cluster nodes.
   > **Why**: When configured, Ghostlink requires a random-nonce HMAC-SHA256 handshake over a challenge port before granting temporary IP admission to a contributor.
 - [ ] **Restrict Allowed Peers (`rpc_allowed_peers`)**: Define `rpc_allowed_peers` in `ghostlink.toml` with explicit IPv4 addresses or CIDR subnets (e.g. `["192.168.1.0/24"]`).
-  > **Why**: An empty list exposes the RPC port to any host on the network. The allowlist proxy ensures only trusted IP ranges can connect.
+  > **Why**: An empty list exposes the RPC port to any host on the network. The allowlist proxy (or TLS terminator, when RPC TLS is enabled) ensures only trusted IP ranges can connect.
+- [ ] **RPC TLS policy (if enabled)**: Confirm `enable_rpc_tls=true` only when both `rpc_allowed_peers` and `rpc_shared_secret` are set. With TLS on a non-loopback bind, a missing policy makes the node refuse to contribute, bind no public RPC port, start no terminator, and advertise nothing.
+- [ ] **Discovery token (if used)**: Set the same `GHOSTLINK_DISCOVERY_AUTH_TOKEN` (or `discovery_auth_token`) on every node if you rely on authenticated UDP/mDNS. Without a token, discovery remains the zero-config unauthenticated path; verified mDNS requires all peers to run a build that supports it and share the token.
 
 ### 3. Opt-In Compute Contribution
 - [ ] **Default-Off Contributor Mode**: Confirm `contribute_compute = false` by default on all nodes.
@@ -179,11 +181,28 @@ Verify firewall rules and bindings match Ghostlink's system port architecture:
 | `:8000` | **Go Control Plane** | **Public / Browser** | **Single public entry point** for Web GUI and external clients. Handles CORS and proxies API calls internally. |
 | `:8003` | **Rust Internal API** | Internal Loopback / Private | Internal engine API. Requires Bearer API key authentication. |
 | `:8080` | `llama-server` | Internal Loopback | Local native inference engine instance. |
-| `:50052` | `ggml-rpc-server` | LAN (allowlisted) | Distributed RPC tensor execution worker port. |
+| `:50052` | `ggml-rpc-server` / RPC TLS terminator | LAN (allowlisted) | Distributed RPC tensor execution worker port; with `enable_rpc_tls`, the public port is the TLS terminator and the worker stays on loopback (`rpc_port + 1000`). |
+| `:52052` | RPC HMAC auth handshake | LAN (allowlisted) | Nonce challenge when `rpc_shared_secret` is set (`rpc_port + 2000`); issues a 300 s admission for the source IP. |
 | `:11134` | UDP/mDNS Discovery | LAN | Cluster auto-discovery and HMAC challenge auth port. |
 
 > [!IMPORTANT]
 > **GUI Port Restriction**: The Web GUI **NEVER** connects directly to port `:8003`. All browser requests must target the Go control plane on port `:8000`. Direct browser calls to `:8003` will fail due to CORS or route restrictions.
+
+## RPC TLS and Discovery Authentication
+
+### RPC TLS (opt-in)
+
+- `enable_rpc_tls = true` on a non-loopback bind requires **both** a non-empty `rpc_allowed_peers` and a non-whitespace `rpc_shared_secret`. If either is missing, Ghostlink logs an error, refuses to contribute, does not bind `rpc_port` publicly, starts no TLS terminator, does not advertise the node, and does not panic.
+- With TLS enabled, `ggml-rpc-server` binds `127.0.0.1:rpc_port + 1000`; the TLS terminator binds `host:rpc_port` and enforces the allowlist + admission policy after the TLS handshake. The HMAC auth port listens on `rpc_port + 2000` (default `52052`) and issues the 300 s admission grant.
+- The coordinator creates one TLS client proxy per peer. Peers whose probe fails are excluded and the tensor split is recomputed; if every peer fails, the model load returns an error instead of falling back to plaintext. Mixed TLS/non-TLS clusters therefore fail closed for affected peers/loads. This is a behavior change for deployments that previously relied on silent downgrade.
+- RPC TLS is one-way: the contributor uses a self-signed certificate and the coordinator presents no client certificate. HMAC admission is separate. mTLS between fabric nodes is not implemented; use a VPN/private network or a terminating proxy for mutual authentication.
+- Restart is required for settings changes; the TLS terminator and auth port are process-lifetime.
+
+### Discovery Authentication (opt-in)
+
+- Set `GHOSTLINK_DISCOVERY_AUTH_TOKEN` (or `discovery_auth_token` in settings) to the same value on every node. When set, UDP v2 enforcement and verified mDNS are used. Without a token, the existing zero-config unauthenticated discovery remains the default.
+- Verified mDNS requires every peer to run a build with authenticated mDNS and share the token. Mixed networks will not show unverified peers over mDNS/UDP; this is fail-closed. Keep a single token per cluster and rotate it with a maintenance window.
+- UDP replay state is per listener/process and not durable; restart re-opens the 30 s window. There is no rate limiting; deploy behind a firewall/segment that limits scan/flooding noise. Legacy CRC32 remains opt-in and is not cryptographic.
 
 ## Configuration File Usage
 

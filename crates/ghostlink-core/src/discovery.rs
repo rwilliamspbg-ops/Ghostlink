@@ -2,6 +2,53 @@
 //!
 //! This module provides a lightweight broadcast path that can coexist with
 //! raw L2 discovery. Frames retain the same binary payload format.
+//!
+//! # Security model (spoofing / replay)
+//!
+//! * **v2 auth (HMAC-SHA256).** When an `auth_token` is configured, the wire
+//!   format is `frame || "GL" || version(1) || timestamp_le(u64) ||
+//!   nonce(16) || HMAC-SHA256(32)`. The MAC covers the frame bytes plus the
+//!   marker, protocol version, timestamp and nonce, and is verified with a
+//!   constant-time comparison. A peer without the token cannot forge, modify
+//!   or replay-with-modification a datagram.
+//! * **Timestamp skew.** Datagrams older or newer than
+//!   `DISCOVERY_AUTH_MAX_SKEW_SECS` (30s) in either direction are rejected
+//!   before the MAC is checked (the timestamp itself is MAC'd, so this only
+//!   bounds how long a captured datagram stays usable). It bounds replay; it
+//!   does not provide freshness beyond that window.
+//! * **Replay.** Each decoder instance owns a `ReplayCache` of up to
+//!   `DISCOVERY_NONCE_CACHE_CAPACITY` (4096) nonces, FIFO-evicted. The nonce
+//!   is inserted only *after* the MAC verifies, so forged datagrams cannot
+//!   poison or pre-fill the cache. Scope: the cache is per call/process and
+//!   per listener instance (`broadcast_and_collect`, `respond_once`, or one
+//!   `serve_discovery*` loop) — it is not shared across sockets, processes or
+//!   restarts. A long-lived listener rejects repeats; a process restart (or
+//!   a second listener) has empty nonce state, so a datagram captured within
+//!   the 30s window can be replayed then. Closing that fully needs
+//!   durable/shared nonce state (or a session/timestamp-based protocol),
+//!   which is deliberately out of scope here.
+//! * **Legacy CRC32.** Opt-in (`allow_legacy_crc32`, default `false`) for
+//!   migration only. It is a 32-bit checksum keyed with the token, not a
+//!   cryptographic MAC: it is linear and not collision/PRF resistant, so it
+//!   must not be treated as authentication. When enabled it is a downgrade
+//!   path and should be removed once all peers speak v2.
+//! * **Max datagram.** `max_datagram_size` (default 2048) is enforced before
+//!   any parsing, and the receive buffer is sized `max + 1` so an oversized
+//!   datagram is rejected rather than truncated into something that might
+//!   decode. Truncated datagrams fail the auth-length/CRC checks.
+//! * **Rate limiting: none.** There is no per-source or global token bucket.
+//!   The replay cache bounds some abuse but a peer flooding *valid* datagrams
+//!   (or a compromised sender) can still evict FIFO entries and consume CPU;
+//!   forged datagrams are rejected before touching the cache. This is a
+//!   residual DoS risk, not a spoofing protection.
+//! * **Default (no token).** `enforce_auth` defaults to `false`, so unauthenticated
+//!   frames are accepted — the zero-config/dev behavior, preserved. Setting
+//!   `enforce_auth = true` without a token is a hard config error (fail
+//!   closed), as is a `max_datagram_size` outside 1..=65535.
+//!
+//! Replay protection is only as strong as the nonce cache's lifetime: keep a
+//! single long-lived listener per node rather than starting a new
+//! `respond_once`/`serve_discovery` per request if replay resistance matters.
 
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
@@ -33,6 +80,7 @@ pub struct DiscoveryServeStats {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum DatagramDecodeError {
     DatagramTooShortForAuth,
+    DatagramTooLarge,
     InvalidAuthTrailerLength,
     UnsupportedAuthProtocolVersion(u8),
     AuthTimestampOutsideWindow,
@@ -47,6 +95,7 @@ impl std::fmt::Display for DatagramDecodeError {
             Self::DatagramTooShortForAuth => {
                 write!(f, "discovery datagram too short for auth trailer")
             }
+            Self::DatagramTooLarge => write!(f, "discovery datagram exceeds max_datagram_size"),
             Self::InvalidAuthTrailerLength => write!(f, "invalid auth trailer length"),
             Self::UnsupportedAuthProtocolVersion(version) => {
                 write!(f, "unsupported discovery auth protocol version {version}")
@@ -73,6 +122,12 @@ const DISCOVERY_NONCE_LEN: usize = 16;
 const DISCOVERY_AUTH_TRAILER_LEN: usize = 2 + 1 + 8 + DISCOVERY_NONCE_LEN + DISCOVERY_AUTH_TAG_LEN;
 const DISCOVERY_AUTH_MAX_SKEW_SECS: u64 = 30;
 const DISCOVERY_NONCE_CACHE_CAPACITY: usize = 4096;
+/// Largest UDP payload we are willing to buffer/allocate for a single
+/// datagram (IPv4 UDP length field is 16 bits; 65535 is the wire maximum,
+/// and no legitimate discovery frame is anywhere near it). Configured values
+/// above this are rejected instead of risking a huge allocation or silently
+/// truncating a datagram into a bogus frame.
+const MAX_DISCOVERY_DATAGRAM_CONFIG: usize = 65535;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -136,6 +191,34 @@ impl Default for UdpDiscoveryConfig {
     }
 }
 
+/// Reject configurations that would make receive buffering ambiguous or
+/// unbounded. `max_datagram_size` is the hard cap for a single datagram: the
+/// receive buffer is sized `max_datagram_size + 1` so a datagram larger than
+/// the cap is still read in full (and rejected) rather than truncated into
+/// something that might decode as a valid frame.
+fn validate_receive_config(config: &UdpDiscoveryConfig) -> Result<(), String> {
+    if config.max_datagram_size == 0 || config.max_datagram_size > MAX_DISCOVERY_DATAGRAM_CONFIG {
+        return Err(format!(
+            "discovery config error: max_datagram_size {} is outside 1..={MAX_DISCOVERY_DATAGRAM_CONFIG}",
+            config.max_datagram_size
+        ));
+    }
+    Ok(())
+}
+
+/// True when the OS rejected `recv_from` because the datagram exceeded the
+/// buffer (WSAEMSGSIZE/EMSGSIZE). On Windows this is returned as an error
+/// rather than a truncated length, so callers must treat it as "drop this
+/// datagram", not a fatal socket error. On Unix the read simply returns the
+/// buffer length, which the caller checks separately.
+fn is_datagram_too_large_error(err: &io::Error) -> bool {
+    // WSAEMSGSIZE (Windows) / EMSGSIZE (Linux). On Windows this is returned
+    // as an error rather than a truncated length, so callers must treat it
+    // as "drop this datagram", not a fatal socket error. On Unix the read
+    // simply returns the buffer length, which the caller checks separately.
+    matches!(err.raw_os_error(), Some(10040) | Some(9069))
+}
+
 /// Broadcast a discovery frame over UDP and collect any valid replies with their source addresses.
 pub fn broadcast_and_collect(
     frame: &DiscoveryFrame,
@@ -148,6 +231,7 @@ pub fn broadcast_and_collect(
                 .to_string(),
         );
     }
+    validate_receive_config(config)?;
 
     let socket = UdpSocket::bind(config.bind_addr)
         .map_err(|e| format!("failed to bind UDP discovery socket: {e}"))?;
@@ -164,13 +248,27 @@ pub fn broadcast_and_collect(
         .map_err(|e| format!("failed to send UDP discovery datagram: {e}"))?;
 
     let mut peers = Vec::new();
-    let mut recv_buf = vec![0_u8; config.max_datagram_size.max(256)];
+    // +1 so an oversized datagram is read to its (capped) full length and
+    // rejected by the decoder instead of being truncated into a frame that
+    // might still validate.
+    let mut recv_buf = vec![0_u8; config.max_datagram_size + 1];
     let deadline = Instant::now() + config.response_timeout;
     let mut replay_cache = ReplayCache::default();
 
     while Instant::now() < deadline {
         match socket.recv_from(&mut recv_buf) {
             Ok((read, addr)) => {
+                if read > config.max_datagram_size {
+                    if config.enforce_auth {
+                        tracing::warn!(
+                            "Secure Discovery: Dropping oversized datagram ({} bytes > max {}): {}",
+                            read,
+                            config.max_datagram_size,
+                            addr
+                        );
+                    }
+                    continue;
+                }
                 let datagram = &recv_buf[..read];
 
                 // If enforce_auth is true but no token is provided, this is a config error.
@@ -180,6 +278,7 @@ pub fn broadcast_and_collect(
                     config.auth_token.as_deref(),
                     config.allow_legacy_crc32,
                     Some(&mut replay_cache),
+                    config.max_datagram_size,
                 );
 
                 match decode_result {
@@ -200,6 +299,7 @@ pub fn broadcast_and_collect(
                     err.kind(),
                     io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                 ) => {}
+            Err(err) if is_datagram_too_large_error(&err) => continue,
             Err(err) => return Err(format!("failed while receiving UDP discovery reply: {err}")),
         }
     }
@@ -222,6 +322,7 @@ pub fn respond_once(
                 .to_string(),
         );
     }
+    validate_receive_config(config)?;
 
     let socket = UdpSocket::bind(config.bind_addr)
         .map_err(|e| format!("failed to bind UDP discovery listener socket: {e}"))?;
@@ -229,7 +330,7 @@ pub fn respond_once(
         .set_read_timeout(Some(Duration::from_millis(100)))
         .map_err(|e| format!("failed to configure UDP listener timeout: {e}"))?;
 
-    let mut recv_buf = vec![0_u8; config.max_datagram_size.max(256)];
+    let mut recv_buf = vec![0_u8; config.max_datagram_size + 1];
     let deadline = Instant::now() + config.response_timeout;
     let mut replay_cache = ReplayCache::default();
 
@@ -244,6 +345,7 @@ pub fn respond_once(
             {
                 continue;
             }
+            Err(err) if is_datagram_too_large_error(&err) => continue,
             Err(err) => {
                 return Err(format!(
                     "failed while waiting for UDP discovery datagram: {err}"
@@ -251,11 +353,24 @@ pub fn respond_once(
             }
         };
 
+        if read > config.max_datagram_size {
+            if config.enforce_auth {
+                tracing::warn!(
+                    "Secure Responder: Dropping oversized datagram ({} bytes > max {}): {}",
+                    read,
+                    config.max_datagram_size,
+                    peer_addr
+                );
+            }
+            continue;
+        }
+
         let decode_result = decode_datagram_with_options(
             &recv_buf[..read],
             config.auth_token.as_deref(),
             config.allow_legacy_crc32,
             Some(&mut replay_cache),
+            config.max_datagram_size,
         );
 
         let incoming = match decode_result {
@@ -315,6 +430,7 @@ pub fn serve_discovery_with_stats(
                 .to_string(),
         );
     }
+    validate_receive_config(config)?;
 
     let socket = UdpSocket::bind(config.bind_addr)
         .map_err(|e| format!("failed to bind UDP discovery listener socket: {e}"))?;
@@ -329,7 +445,10 @@ pub fn serve_discovery_with_stats(
     let reply_bytes = encode_datagram(&reply, config.auth_token.as_deref());
 
     let mut stats = DiscoveryServeStats::default();
-    let mut recv_buf = vec![0_u8; config.max_datagram_size.max(256)];
+    // +1 so an oversized datagram is read to its (capped) full length and
+    // rejected by the decoder instead of being truncated into a frame that
+    // might still validate.
+    let mut recv_buf = vec![0_u8; config.max_datagram_size + 1];
     let mut replay_cache = ReplayCache::default();
 
     loop {
@@ -341,11 +460,16 @@ pub fn serve_discovery_with_stats(
 
         match socket.recv_from(&mut recv_buf) {
             Ok((read, peer_addr)) => {
+                if read > config.max_datagram_size {
+                    stats.drops.malformed += 1;
+                    continue;
+                }
                 match decode_datagram_with_options(
                     &recv_buf[..read],
                     config.auth_token.as_deref(),
                     config.allow_legacy_crc32,
                     Some(&mut replay_cache),
+                    config.max_datagram_size,
                 ) {
                     Ok(incoming)
                         if matches!(incoming.kind, FrameKind::Join | FrameKind::Discovery) =>
@@ -370,6 +494,9 @@ pub fn serve_discovery_with_stats(
                     err.kind(),
                     io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                 ) => {}
+            Err(err) if is_datagram_too_large_error(&err) => {
+                stats.drops.malformed += 1;
+            }
             Err(err) => {
                 return Err(format!(
                     "failed while receiving UDP discovery request: {err}"
@@ -397,12 +524,31 @@ fn encode_datagram(frame: &DiscoveryFrame, auth_token: Option<&str>) -> Vec<u8> 
     }
 }
 
+/// Test helper: encode a v2 datagram with a caller-chosen timestamp/nonce so
+/// skew and replay can be exercised deterministically without sleeping.
+#[cfg(test)]
+fn encode_datagram_with_auth(
+    frame: &DiscoveryFrame,
+    auth_token: &str,
+    timestamp_secs: u64,
+    nonce: u128,
+) -> Vec<u8> {
+    let mut datagram = frame.encode();
+    let tag = auth_tag_v2(&datagram, auth_token, timestamp_secs, nonce);
+    datagram.extend_from_slice(&DISCOVERY_AUTH_MARKER);
+    datagram.push(DISCOVERY_AUTH_PROTOCOL_VERSION);
+    datagram.extend_from_slice(&timestamp_secs.to_le_bytes());
+    datagram.extend_from_slice(&nonce.to_le_bytes());
+    datagram.extend_from_slice(&tag);
+    datagram
+}
+
 #[cfg(test)]
 fn decode_datagram(
     datagram: &[u8],
     auth_token: Option<&str>,
 ) -> Result<DiscoveryFrame, DatagramDecodeError> {
-    decode_datagram_with_options(datagram, auth_token, false, None)
+    decode_datagram_with_options(datagram, auth_token, false, None, 2048)
 }
 
 fn decode_datagram_with_options(
@@ -410,25 +556,28 @@ fn decode_datagram_with_options(
     auth_token: Option<&str>,
     allow_legacy_crc32: bool,
     replay_cache: Option<&mut ReplayCache>,
+    max_datagram_size: usize,
 ) -> Result<DiscoveryFrame, DatagramDecodeError> {
-    if let Some(token) = auth_token {
-        if datagram.len() < DISCOVERY_AUTH_TRAILER_LEN {
-            return Err(DatagramDecodeError::DatagramTooShortForAuth);
-        }
+    // Hard cap before any parsing: a datagram larger than the configured
+    // maximum is never decoded, even if its prefix would happen to validate.
+    if datagram.len() > max_datagram_size {
+        return Err(DatagramDecodeError::DatagramTooLarge);
+    }
 
+    if let Some(token) = auth_token {
         let v2_result = decode_v2_auth_datagram(datagram, token, replay_cache);
         if v2_result.is_ok() {
             return v2_result;
         }
 
-        if allow_legacy_crc32 {
-            tracing::warn!(
-                "Discovery auth fallback enabled: accepting legacy CRC32 checksum mode; this mode is compatibility-only and does not provide cryptographic authentication"
-            );
-            return decode_legacy_crc32_checksum_datagram(datagram, token);
+        if !allow_legacy_crc32 {
+            return v2_result;
         }
 
-        v2_result
+        tracing::warn!(
+            "Discovery auth fallback enabled: accepting legacy CRC32 checksum mode; this mode is compatibility-only and does not provide cryptographic authentication"
+        );
+        decode_legacy_crc32_checksum_datagram(datagram, token)
     } else {
         DiscoveryFrame::decode(datagram).map_err(DatagramDecodeError::FrameDecode)
     }
@@ -439,6 +588,10 @@ fn decode_v2_auth_datagram(
     token: &str,
     replay_cache: Option<&mut ReplayCache>,
 ) -> Result<DiscoveryFrame, DatagramDecodeError> {
+    if datagram.len() < DISCOVERY_AUTH_TRAILER_LEN {
+        return Err(DatagramDecodeError::DatagramTooShortForAuth);
+    }
+
     let (frame_bytes, trailer) = datagram.split_at(datagram.len() - DISCOVERY_AUTH_TRAILER_LEN);
 
     let marker = trailer
@@ -471,16 +624,22 @@ fn decode_v2_auth_datagram(
         .try_into()
         .map_err(|_| DatagramDecodeError::InvalidAuthTrailerLength)?;
     let nonce = u128::from_le_bytes(nonce_bytes);
+
+    let received_tag = trailer
+        .get(27..)
+        .ok_or(DatagramDecodeError::InvalidAuthTrailerLength)?;
+    // Verify the MAC before consuming the nonce from the replay cache. A
+    // forged datagram must not be able to burn a nonce (which would let an
+    // on-path attacker either deny service to a legitimate datagram that
+    // happens to reuse it, or evict legitimate entries from the bounded
+    // cache by flooding forged nonces).
+    verify_auth_tag_v2(frame_bytes, token, timestamp_secs, nonce, received_tag)?;
+
     if let Some(cache) = replay_cache {
         if !cache.check_and_insert(nonce) {
             return Err(DatagramDecodeError::ReplayNonceDetected);
         }
     }
-
-    let received_tag = trailer
-        .get(27..)
-        .ok_or(DatagramDecodeError::InvalidAuthTrailerLength)?;
-    verify_auth_tag_v2(frame_bytes, token, timestamp_secs, nonce, received_tag)?;
 
     DiscoveryFrame::decode(frame_bytes).map_err(DatagramDecodeError::FrameDecode)
 }
@@ -974,5 +1133,247 @@ mod tests {
             .expect("responder thread join")
             .expect("responder should return result");
         assert!(responded.is_some());
+    }
+}
+
+#[cfg(test)]
+mod auth_hardening_tests {
+    use super::*;
+    use std::thread;
+
+    fn frame(id: &str) -> DiscoveryFrame {
+        DiscoveryFrame {
+            kind: FrameKind::Join,
+            node: NodeResources::new(id, 12.0, 32.0, "8.6", None),
+        }
+    }
+
+    fn valid_datagram(token: &str) -> Vec<u8> {
+        encode_datagram(&frame("node-valid"), Some(token))
+    }
+
+    #[test]
+    fn valid_v2_datagram_is_accepted() {
+        let datagram = valid_datagram("correct horse battery staple");
+        let decoded = decode_datagram(&datagram, Some("correct horse battery staple"))
+            .expect("valid v2 datagram must decode");
+        assert_eq!(decoded.node.id, "node-valid");
+        assert_eq!(decoded.kind, FrameKind::Join);
+    }
+
+    #[test]
+    fn replayed_nonce_is_rejected() {
+        let datagram = valid_datagram("secret");
+        let mut cache = ReplayCache::default();
+
+        assert!(decode_datagram_with_options(
+            &datagram,
+            Some("secret"),
+            false,
+            Some(&mut cache),
+            2048
+        )
+        .is_ok());
+
+        match decode_datagram_with_options(&datagram, Some("secret"), false, Some(&mut cache), 2048)
+        {
+            Err(DatagramDecodeError::ReplayNonceDetected) => {}
+            other => panic!("expected replay rejection, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn timestamp_outside_skew_is_rejected() {
+        let now = current_unix_timestamp_secs();
+
+        let stale = encode_datagram_with_auth(
+            &frame("node-stale"),
+            "secret",
+            now - DISCOVERY_AUTH_MAX_SKEW_SECS - 1,
+            random_nonce(),
+        );
+        assert!(matches!(
+            decode_datagram(&stale, Some("secret")),
+            Err(DatagramDecodeError::AuthTimestampOutsideWindow)
+        ));
+
+        let future = encode_datagram_with_auth(
+            &frame("node-future"),
+            "secret",
+            now + DISCOVERY_AUTH_MAX_SKEW_SECS + 1,
+            random_nonce(),
+        );
+        assert!(matches!(
+            decode_datagram(&future, Some("secret")),
+            Err(DatagramDecodeError::AuthTimestampOutsideWindow)
+        ));
+
+        // Exactly at the skew boundary is still accepted (documented
+        // inclusive window); this also guards against an off-by-one that
+        // would break legitimate packets under clock jitter.
+        let boundary = encode_datagram_with_auth(
+            &frame("node-boundary"),
+            "secret",
+            now - DISCOVERY_AUTH_MAX_SKEW_SECS,
+            random_nonce(),
+        );
+        assert!(decode_datagram(&boundary, Some("secret")).is_ok());
+    }
+
+    #[test]
+    fn wrong_mac_is_rejected() {
+        let mut datagram = valid_datagram("secret");
+        let tag_start = datagram.len() - DISCOVERY_AUTH_TAG_LEN;
+        datagram[tag_start] ^= 0x01;
+
+        assert!(matches!(
+            decode_datagram(&datagram, Some("secret")),
+            Err(DatagramDecodeError::AuthTagMismatch)
+        ));
+
+        // A valid datagram under a different token is also rejected.
+        assert!(matches!(
+            decode_datagram(&valid_datagram("secret"), Some("wrong")),
+            Err(DatagramDecodeError::AuthTagMismatch)
+        ));
+    }
+
+    #[test]
+    fn truncated_datagram_is_rejected() {
+        let datagram = valid_datagram("secret");
+        for cut in [1_usize, 8, 20, 40, 56] {
+            let truncated = &datagram[..datagram.len() - cut];
+            assert!(
+                decode_datagram(truncated, Some("secret")).is_err(),
+                "truncation by {cut} bytes must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn oversized_datagram_is_rejected_before_parsing() {
+        let datagram = valid_datagram("secret");
+        let mut oversized = datagram.clone();
+        oversized.extend_from_slice(&[0u8; 64]);
+
+        assert!(matches!(
+            decode_datagram_with_options(&oversized, Some("secret"), false, None, datagram.len()),
+            Err(DatagramDecodeError::DatagramTooLarge)
+        ));
+    }
+
+    #[test]
+    fn forged_datagram_does_not_consume_replay_nonce() {
+        // Regression test for the previous ordering, which inserted the nonce
+        // into the replay cache *before* verifying the MAC. An on-path
+        // attacker could then burn a victim's nonce (or flood the bounded
+        // cache with forged nonces). With MAC-first ordering, a forged
+        // datagram must leave the cache clean so the legitimate datagram
+        // carrying the same nonce still verifies.
+        let nonce = random_nonce();
+        let now = current_unix_timestamp_secs();
+
+        let mut forged = encode_datagram_with_auth(&frame("node-forged"), "secret", now, nonce);
+        let tag_start = forged.len() - DISCOVERY_AUTH_TAG_LEN;
+        forged[tag_start] ^= 0xff;
+
+        let mut cache = ReplayCache::default();
+        assert!(matches!(
+            decode_datagram_with_options(&forged, Some("secret"), false, Some(&mut cache), 2048),
+            Err(DatagramDecodeError::AuthTagMismatch)
+        ));
+
+        let legit = encode_datagram_with_auth(&frame("node-legit"), "secret", now, nonce);
+        assert!(
+            decode_datagram_with_options(&legit, Some("secret"), false, Some(&mut cache), 2048)
+                .is_ok(),
+            "forged datagram must not consume the replay nonce"
+        );
+    }
+
+    #[test]
+    fn legacy_crc32_rejected_when_not_allowed() {
+        let frame_bytes = frame("node-legacy").encode();
+        let mut datagram = frame_bytes.clone();
+        let tag = legacy_crc32_checksum_tag(&frame_bytes, "secret");
+        datagram.extend_from_slice(&tag.to_le_bytes());
+
+        // With the legacy path disabled, the v2 parse must fail and there is
+        // no downgrade to the non-cryptographic checksum.
+        assert!(
+            decode_datagram_with_options(&datagram, Some("secret"), false, None, 2048).is_err(),
+            "legacy CRC32 must be rejected when allow_legacy_crc32 is false"
+        );
+
+        let decoded = decode_datagram_with_options(&datagram, Some("secret"), true, None, 2048)
+            .expect("legacy CRC32 must decode when explicitly allowed");
+        assert_eq!(decoded.node.id, "node-legacy");
+    }
+
+    #[test]
+    fn unauthenticated_and_truncated_frames_are_handled() {
+        let datagram = frame("node-plain").encode();
+        assert_eq!(
+            decode_datagram(&datagram, None)
+                .expect("plain frame")
+                .node
+                .id,
+            "node-plain"
+        );
+        assert!(decode_datagram(&datagram[..datagram.len() - 1], None).is_err());
+
+        let mut oversized = datagram.clone();
+        oversized.extend_from_slice(&[0u8; 64]);
+        assert!(matches!(
+            decode_datagram_with_options(&oversized, None, false, None, datagram.len()),
+            Err(DatagramDecodeError::DatagramTooLarge)
+        ));
+    }
+
+    #[test]
+    fn responder_ignores_datagram_larger_than_max_datagram_size() {
+        // Socket-level check that the receive buffer/read length enforces the
+        // configured cap rather than decoding a truncated datagram.
+        let listener = UdpSocket::bind("127.0.0.1:0").expect("bind temp listener");
+        let port = listener.local_addr().expect("local addr").port();
+        drop(listener);
+
+        let responder_config = UdpDiscoveryConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], port)),
+            response_timeout: Duration::from_millis(250),
+            auth_token: Some("secret".to_string()),
+            max_datagram_size: 64,
+            ..UdpDiscoveryConfig::default()
+        };
+
+        let responder_cfg = responder_config.clone();
+        let handle = thread::spawn(move || {
+            let node = NodeResources::new("node-listener", 16.0, 32.0, "8.6", None);
+            respond_once(&node, &responder_cfg)
+        });
+
+        // Give the responder thread time to reach its recv loop before
+        // sending (same headroom reasoning as the other socket tests).
+        thread::sleep(Duration::from_millis(200));
+
+        let datagram = encode_datagram(&frame("node-attacker"), Some("secret"));
+        assert!(
+            datagram.len() > 64,
+            "test datagram must exceed the 64-byte cap (got {})",
+            datagram.len()
+        );
+        let sender = UdpSocket::bind("127.0.0.1:0").expect("bind sender");
+        sender
+            .send_to(&datagram, SocketAddr::from(([127, 0, 0, 1], port)))
+            .expect("send oversized datagram");
+
+        let responded = handle
+            .join()
+            .expect("responder thread join")
+            .expect("responder should return result");
+        assert!(
+            responded.is_none(),
+            "a datagram larger than max_datagram_size must not be answered"
+        );
     }
 }

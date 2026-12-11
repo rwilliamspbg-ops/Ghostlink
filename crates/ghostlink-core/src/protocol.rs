@@ -5,6 +5,15 @@
 //! - CRC32 checksums for frame integrity (hardware-accelerated via crc32fast)
 //! - Sequence numbers and versioning for ordering
 //! - Zero-copy encoding with thread-local buffers
+//!
+//! # Integrity vs. authentication
+//!
+//! The CRC32 in the frame header is an error-detecting checksum only: it is
+//! not a MAC and provides no authenticity or anti-replay property. Anyone
+//! who can write to the wire can recompute a CRC over modified bytes. UDP
+//! discovery authentication (HMAC-SHA256 v2 with timestamp/nonce) lives in
+//! `discovery.rs`, and authenticated mDNS TXT records live in `mdns.rs`;
+//! this module just carries the opaque payload that those layers sign.
 
 use crc32fast::Hasher;
 

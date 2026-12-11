@@ -7393,7 +7393,14 @@ fn start_openai_api_server(port: u16, host: &str) -> Result<()> {
         // qualifying peers, or (once `rpc_shared_secret` is set) every peer
         // fails the handshake — all of which reproduce single-node
         // behavior exactly.
-        let (rpc_servers, tensor_split, tensor_override, dist_warning, require_offload) = async {
+        let (
+            rpc_servers,
+            tensor_split,
+            tensor_override,
+            dist_warning,
+            require_offload,
+            rpc_tls_plan_error,
+        ) = async {
             let (
                 peers,
                 local_vram,
@@ -7511,96 +7518,125 @@ fn start_openai_api_server(port: u16, host: &str) -> Result<()> {
             };
 
             if peers.is_empty() {
-                (None, None, None, None, require_offload)
+                (None, None, None, None, require_offload, None)
             } else {
-                let split =
-                    rpc_cluster::compute_tensor_split(local_vram, local_system_memory, &peers);
-                match rpc_cluster::validate_distributed_offload(effective_ngl, &split) {
-                    Ok(()) => {
-                        // Which tensors go remote, decided by class rather than by an
-                        // equal layer share. A `-ts` ratio alone puts attention, the KV
-                        // cache and lm_head behind a network round trip per token.
-                        let peer_vram = peers.iter().map(|p| p.vram_gb).sum::<f32>();
-                        let plan = tensor_plan::plan_tensor_classes(
-                            local_vram,
-                            model_size_gb,
-                            peer_vram,
-                            tensor_plan::LatencyProfile {
-                                peer_rtt_ms: rpc_peer_rtt_ms(),
-                                local_cpu_penalty_ms: local_cpu_offload_penalty_ms(),
-                            },
-                        );
-                        // `-ot` resolves buffer types against *registered* devices, and
-                        // ggml-rpc names a remote device `RPC0[endpoint]` (ggml-rpc.cpp:1092).
-                        // The bare word "RPC" is rejected by llama-server, so the peer
-                        // address has to go in the value.
-                        let (rpc_servers_str, buffer_endpoint) = if use_rpc_tls {
-                            let mut local_ports: Vec<u16> = Vec::with_capacity(peers.len());
-                            for peer in &peers {
-                                match rpc_tls::spawn_client_proxy(peer.addr).await {
-                                    Ok(port) => local_ports.push(port),
-                                    Err(err) => {
-                                        tracing::warn!(
-                                            "rpc_tls: failed to spawn client proxy to {}: {}",
-                                            peer.addr,
-                                            err
-                                        );
-                                    }
-                                }
-                            }
-                            if local_ports.len() != peers.len() {
-                                (
-                                    rpc_cluster::rpc_flag_value(&peers),
-                                    peers[0].addr.to_string(),
-                                )
-                            } else {
-                                let s = local_ports
-                                    .iter()
-                                    .map(|p| format!("127.0.0.1:{p}"))
-                                    .collect::<Vec<_>>()
-                                    .join(",");
-                                (s, format!("127.0.0.1:{}", local_ports[0]))
-                            }
-                        } else {
+                // RPC TLS: plan one client proxy per peer and drop any peer
+                // whose proxy does not come up, before the tensor split is
+                // computed so an excluded peer is never still assigned remote
+                // tensors. There is no plaintext fallback here — a peer whose
+                // TLS proxy fails must be excluded (or, if every peer fails,
+                // the whole load must error), never silently downgraded to
+                // raw `rpc_flag_value`.
+                let (peers, rpc_servers_str, buffer_endpoint, rpc_tls_plan_error) = if use_rpc_tls {
+                    match rpc_cluster::plan_rpc_tls_peers(&peers, |peer| {
+                        rpc_tls::spawn_client_proxy(peer.addr)
+                    })
+                    .await
+                    {
+                        Ok(proxied) => {
+                            let kept: Vec<rpc_cluster::RpcPeer> =
+                                proxied.iter().map(|(peer, _)| peer.clone()).collect();
+                            let rpc_servers = proxied
+                                .iter()
+                                .map(|(_, port)| format!("127.0.0.1:{port}"))
+                                .collect::<Vec<_>>()
+                                .join(",");
                             (
-                                rpc_cluster::rpc_flag_value(&peers),
-                                peers[0].addr.to_string(),
+                                kept,
+                                rpc_servers,
+                                format!("127.0.0.1:{}", proxied[0].1),
+                                None,
                             )
-                        };
-                        let buffer_type = tensor_plan::rpc_buffer_type(&buffer_endpoint);
-                        let override_value = tensor_plan::override_flag_value(&plan, &buffer_type);
-                        if override_value.is_empty() {
-                            tracing::info!(
-                                "rpc_cluster: no tensor class is worth placing remotely \
-                                 (local_vram={:.2} GB, model={:.2} GB, peer_vram={:.2} GB, \
-                                 rtt={} ms) -- keeping the whole model local",
+                        }
+                        Err(err) => (Vec::new(), String::new(), String::new(), Some(err)),
+                    }
+                } else {
+                    (
+                        peers.clone(),
+                        rpc_cluster::rpc_flag_value(&peers),
+                        peers[0].addr.to_string(),
+                        None,
+                    )
+                };
+
+                if let Some(err) = &rpc_tls_plan_error {
+                    // Every peer's TLS proxy failed: report a clear error
+                    // instead of an empty/plaintext plan.
+                    (
+                        None,
+                        None,
+                        None,
+                        Some(err.clone()),
+                        require_offload,
+                        Some(err.clone()),
+                    )
+                } else {
+                    let split =
+                        rpc_cluster::compute_tensor_split(local_vram, local_system_memory, &peers);
+                    match rpc_cluster::validate_distributed_offload(effective_ngl, &split) {
+                        Ok(()) => {
+                            // Which tensors go remote, decided by class rather than by an
+                            // equal layer share. A `-ts` ratio alone puts attention, the KV
+                            // cache and lm_head behind a network round trip per token.
+                            let peer_vram = peers.iter().map(|p| p.vram_gb).sum::<f32>();
+                            let plan = tensor_plan::plan_tensor_classes(
                                 local_vram,
                                 model_size_gb,
                                 peer_vram,
-                                rpc_peer_rtt_ms()
+                                tensor_plan::LatencyProfile {
+                                    peer_rtt_ms: rpc_peer_rtt_ms(),
+                                    local_cpu_penalty_ms: local_cpu_offload_penalty_ms(),
+                                },
                             );
-                        } else {
-                            tracing::info!(
-                                "rpc_cluster: routing tensor classes remotely: {override_value}"
-                            );
+                            // `-ot` resolves buffer types against *registered* devices, and
+                            // ggml-rpc names a remote device `RPC0[endpoint]` (ggml-rpc.cpp:1092).
+                            // The bare word "RPC" is rejected by llama-server, so the peer
+                            // address has to go in the value.
+                            let buffer_type = tensor_plan::rpc_buffer_type(&buffer_endpoint);
+                            let override_value =
+                                tensor_plan::override_flag_value(&plan, &buffer_type);
+                            if override_value.is_empty() {
+                                tracing::info!(
+                                    "rpc_cluster: no tensor class is worth placing remotely \
+                                     (local_vram={:.2} GB, model={:.2} GB, peer_vram={:.2} GB, \
+                                     rtt={} ms) -- keeping the whole model local",
+                                    local_vram,
+                                    model_size_gb,
+                                    peer_vram,
+                                    rpc_peer_rtt_ms()
+                                );
+                            } else {
+                                tracing::info!(
+                                    "rpc_cluster: routing tensor classes remotely: {override_value}"
+                                );
+                            }
+                            (
+                                Some(rpc_servers_str),
+                                Some(rpc_cluster::tensor_split_flag_value(&split)),
+                                Some(override_value).filter(|s| !s.is_empty()),
+                                None,
+                                require_offload,
+                                None,
+                            )
                         }
-                        (
-                            Some(rpc_servers_str),
-                            Some(rpc_cluster::tensor_split_flag_value(&split)),
-                            Some(override_value).filter(|s| !s.is_empty()),
-                            None,
-                            require_offload,
-                        )
-                    }
-                    Err(warn_msg) => {
-                        tracing::warn!("Distributed offload no-op: {warn_msg}");
-                        (None, None, None, Some(warn_msg), require_offload)
+                        Err(warn_msg) => {
+                            tracing::warn!("Distributed offload no-op: {warn_msg}");
+                            (None, None, None, Some(warn_msg), require_offload, None)
+                        }
                     }
                 }
             }
         }
         .instrument(tracing::info_span!("rpc_peer_discovery_and_admission"))
         .await;
+
+        if let Some(err) = rpc_tls_plan_error {
+            // Fail closed: every peer's TLS client proxy failed. Never fall
+            // back to raw plaintext for any of them (that would silently
+            // downgrade the trust model) — return a clear error instead.
+            tracing::error!("rpc_tls: {err}");
+            return Json(serde_json::json!({ "error": err }));
+        }
 
         if let Some(ref warn_msg) = dist_warning {
             if require_offload {
@@ -13244,21 +13280,41 @@ fn start_openai_api_server(port: u16, host: &str) -> Result<()> {
     // contributor — see `rpc_cluster` module docs.
     let mut settings = load_settings();
 
-    // RPC TLS proxy decision (captured here so the proxy start happens
-    // BEFORE `ensure_contributing` binds the public port, taking precedence
-    // over the allowlist proxy; the settings are also captured below in
-    // `BackendState` for the `/api/security/rpctls/state` read).
+    // RPC TLS proxy decision (captured here so the terminator start below can
+    // enforce the same policy the contributor was started with). The
+    // contributor backend/frontend itself is chosen by
+    // `rpc_cluster::ensure_contributing` (internal loopback backend; the TLS
+    // terminator or allowlist proxy owns the public port). The settings are
+    // also captured in `BackendState` for the `/api/security/rpctls/state`
+    // read).
     let use_rpc_tls = rpc_tls::should_use_tls_proxy(settings.enable_rpc_tls, host);
+    // Captured alongside `use_rpc_tls` so the TLS terminator enforces the same
+    // policy the contributor was started with (settings are reloaded further
+    // down for BackendState; these clones keep one source of truth).
+    let tls_allowed_peers = settings.rpc_allowed_peers.clone();
+    let tls_shared_secret = settings.rpc_shared_secret.clone();
+    let tls_require_admission = !tls_shared_secret.trim().is_empty();
 
     if settings.contribute_compute {
-        rpc_cluster::ensure_contributing(
+        match rpc_cluster::ensure_contributing(
             host,
             settings.rpc_port,
             &settings.rpc_allowed_peers,
             &settings.rpc_shared_secret,
             &rt_handle,
             settings.enable_rpc_tls,
-        );
+        ) {
+            Ok(()) => {}
+            Err(err) => {
+                // ensure_contributing already logged the reason and blocked
+                // contribution/advertisement for the process. Don't start a
+                // respawn loop that would fail every 30s against the same
+                // static policy; the node simply won't contribute.
+                tracing::error!(
+                    "rpc_cluster: RPC contributor disabled for this process (fail closed): {err}"
+                );
+            }
+        }
 
         // `ensure_contributing` is already idempotent and already checks
         // child health (a no-op if the contributor is still alive, a
@@ -13270,31 +13326,41 @@ fn start_openai_api_server(port: u16, host: &str) -> Result<()> {
         // `ensure_contributing` again, so it never respawned despite the
         // function itself already knowing how. Poll it periodically for the
         // lifetime of the process instead, mirroring the UDP-broadcast
-        // background thread's loop+sleep pattern just below.
-        let contribute_host = host.to_string();
-        let contribute_port = settings.rpc_port;
-        let contribute_allowed_peers = settings.rpc_allowed_peers.clone();
-        let contribute_shared_secret = settings.rpc_shared_secret.clone();
-        let contribute_rt_handle = rt_handle.clone();
-        thread::spawn(move || loop {
-            thread::sleep(Duration::from_secs(30));
-            rpc_cluster::ensure_contributing(
-                &contribute_host,
-                contribute_port,
-                &contribute_allowed_peers,
-                &contribute_shared_secret,
-                &contribute_rt_handle,
-                settings.enable_rpc_tls,
-            );
-        });
+        // background thread's loop+sleep pattern just below. Only started
+        // when the initial ensure succeeded: a fail-closed policy error is
+        // static and must not be retried in a loop.
+        if rpc_cluster::rpc_contribution_blocked().is_none() {
+            let contribute_host = host.to_string();
+            let contribute_port = settings.rpc_port;
+            let contribute_allowed_peers = settings.rpc_allowed_peers.clone();
+            let contribute_shared_secret = settings.rpc_shared_secret.clone();
+            let contribute_rt_handle = rt_handle.clone();
+            thread::spawn(move || loop {
+                thread::sleep(Duration::from_secs(30));
+                if let Err(err) = rpc_cluster::ensure_contributing(
+                    &contribute_host,
+                    contribute_port,
+                    &contribute_allowed_peers,
+                    &contribute_shared_secret,
+                    &contribute_rt_handle,
+                    settings.enable_rpc_tls,
+                ) {
+                    tracing::error!(
+                        "rpc_cluster: RPC contributor failed its startup check (fail closed): {err}"
+                    );
+                }
+            });
+        }
     }
+
     // Wait for the contributor child to become healthy before deciding whether to
     // advertise this node as an RPC contributor. `ensure_contributing` spawns the
     // child asynchronously above; evaluating `is_contributing_healthy()` immediately
     // afterwards almost always returns false because the child has not bound its
     // port yet, which would cause this node to broadcast without an rpc_port and
-    // never be used for distributed inference.
-    if settings.contribute_compute {
+    // never be used for distributed inference. Skipped entirely when contribution
+    // is fail-closed blocked (no child will come up).
+    if settings.contribute_compute && rpc_cluster::rpc_contribution_blocked().is_none() {
         for _ in 0..10 {
             if rpc_cluster::is_contributing_healthy() {
                 break;
@@ -13303,7 +13369,10 @@ fn start_openai_api_server(port: u16, host: &str) -> Result<()> {
         }
     }
 
-    let advertised_node = if settings.contribute_compute && rpc_cluster::is_contributing_healthy() {
+    let rpc_contribution_healthy = settings.contribute_compute
+        && rpc_cluster::rpc_contribution_blocked().is_none()
+        && rpc_cluster::is_contributing_healthy();
+    let advertised_node = if rpc_contribution_healthy {
         let mut node = profile
             .node_resources
             .clone()
@@ -13647,37 +13716,65 @@ fn start_openai_api_server(port: u16, host: &str) -> Result<()> {
     let scheduler_state = Arc::clone(&state);
 
     rt.block_on(async {
-        if use_rpc_tls {
+        if settings.contribute_compute
+            && use_rpc_tls
+            && rpc_cluster::rpc_contribution_blocked().is_none()
+        {
             let (internal_port, _) = rpc_cluster::validate_derived_ports(settings.rpc_port)
                 .unwrap_or((settings.rpc_port, 0));
             let backend_addr = SocketAddr::from(([127, 0, 0, 1], internal_port));
-
-            let san_names = vec![host.to_string(), "localhost".to_string()];
-            if let Err(err) = rpc_tls::generate_self_signed_cert(
-                &std::path::PathBuf::from("rpc_tls_cert.pem"),
-                &std::path::PathBuf::from("rpc_tls_key.pem"),
-                san_names,
-            ) {
-                tracing::error!("rpc_tls: failed to generate self-signed certificate: {err}");
-            }
-
-            let listener = tokio::net::TcpListener::bind(format!("{}:{}", host, settings.rpc_port))
-                .await
-                .expect("rpc_tls: failed to bind TLS listener on public port");
-
-            tracing::info!(
-                "rpc_tls: TLS proxy listening on {}/{} forwarding to loopback {}",
-                host,
-                settings.rpc_port,
-                backend_addr
-            );
-
             let cert_path = std::path::PathBuf::from("rpc_tls_cert.pem");
             let key_path = std::path::PathBuf::from("rpc_tls_key.pem");
-            let backend_addr_clone = backend_addr;
-            tokio::spawn(async move {
-                rpc_tls::run_tls_proxy(listener, cert_path, key_path, backend_addr_clone).await
-            });
+
+            let san_names = vec![host.to_string(), "localhost".to_string()];
+            let cert_result = rpc_tls::generate_self_signed_cert(&cert_path, &key_path, san_names);
+            let bind_result: Result<tokio::net::TcpListener, String> = match &cert_result {
+                Ok(()) => tokio::net::TcpListener::bind(format!("{}:{}", host, settings.rpc_port))
+                    .await
+                    .map_err(|e| {
+                        format!(
+                            "rpc_tls: failed to bind TLS listener on {}:{}: {e}",
+                            host, settings.rpc_port
+                        )
+                    }),
+                Err(err) => Err(format!(
+                    "rpc_tls: failed to generate self-signed certificate: {err}"
+                )),
+            };
+
+            match bind_result {
+                Ok(listener) => {
+                    tracing::info!(
+                        "rpc_tls: TLS terminator listening on {}/{} forwarding to loopback {} \
+                         (allowlist={} entries, require_admission={})",
+                        host,
+                        settings.rpc_port,
+                        backend_addr,
+                        tls_allowed_peers.len(),
+                        tls_require_admission
+                    );
+                    let backend_addr_clone = backend_addr;
+                    tokio::spawn(async move {
+                        rpc_tls::run_tls_proxy(
+                            listener,
+                            cert_path,
+                            key_path,
+                            backend_addr_clone,
+                            tls_allowed_peers.clone(),
+                            tls_require_admission,
+                        )
+                        .await
+                    });
+                }
+                Err(msg) => {
+                    // Fail closed: without a working TLS terminator on the
+                    // public port, do not fall back to a plaintext public
+                    // bind and do not advertise this node as a contributor.
+                    rpc_cluster::block_rpc_contribution(msg.clone());
+                    tracing::error!("{msg}");
+                    rpc_cluster::stop_contributing();
+                }
+            }
         }
 
         // The scheduler driver. Each run is a real agent turn through the native
