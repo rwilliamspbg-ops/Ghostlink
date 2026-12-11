@@ -852,8 +852,10 @@ fn random_nonce() -> u128 {
 fn local_addresses() -> Vec<IpAddr> {
     let mut addrs = Vec::new();
 
+    // Default-route source addresses first (primary), then every interface
+    // address (link-local/loopback included) so the MAC-signed list covers
+    // every resolved A/AAAA the daemon returns.
     if let Ok(socket) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) {
-        // Documentation-range address: pure route selection, no traffic.
         if socket.connect(("192.0.2.1", 9)).is_ok() {
             if let Ok(local) = socket.local_addr() {
                 push_unique(&mut addrs, local.ip());
@@ -866,6 +868,12 @@ fn local_addresses() -> Vec<IpAddr> {
             if let Ok(local) = socket.local_addr() {
                 push_unique(&mut addrs, local.ip());
             }
+        }
+    }
+
+    if let Ok(all) = get_if_addrs::get_if_addrs() {
+        for iface in all {
+            push_unique(&mut addrs, iface.ip());
         }
     }
 
