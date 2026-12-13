@@ -5992,7 +5992,74 @@ fn put_session_summary(
     }
 }
 
+/// Extract the host:port from a llama-server base URL (scheme+path tolerated).
+fn parse_backend_port(url: &str) -> Option<u16> {
+    let stripped = url.split("://").nth(1).unwrap_or(url);
+    let hostport = stripped.split('/').next().unwrap_or(stripped);
+    hostport.rsplit(':').next()?.parse::<u16>().ok()
+}
+
+/// Rewrite the port in a llama-server base URL, preserving scheme/host/path.
+fn rewrite_backend_port(url: &str, new_port: u16) -> String {
+    let (scheme, rest) = match url.split_once("://") {
+        Some((s, r)) => (s.to_string(), r.to_string()),
+        None => (String::new(), url.to_string()),
+    };
+    let (hostport, path) = match rest.split_once('/') {
+        Some((hp, p)) => (hp.to_string(), format!("/{}", p)),
+        None => (rest.clone(), String::new()),
+    };
+    let host = hostport
+        .rsplit_once(':')
+        .map(|(h, _)| h)
+        .unwrap_or(&hostport);
+    if scheme.is_empty() {
+        format!("{}:{}", host, new_port) + &path
+    } else {
+        format!("{}://{}:{}", scheme, host, new_port) + &path
+    }
+}
+
+/// Ensure the local llama-server backend does not bind the same port as the
+/// OpenAI API. When they would collide (API on `api_port`, backend on the
+/// same port), bump the backend to `api_port + 1` and persist the new URL so
+/// the native engine spawns llama-server off the API port.
+fn save_settings_to(path: &std::path::Path, settings: &RuntimeSettings) {
+    if let Ok(data) = serde_json::to_string_pretty(settings) {
+        let _ = std::fs::write(path, data);
+    }
+}
+
+/// Core port-collision guard operating on an explicit settings path, so tests
+/// can isolate it from the process-global GHOSTLINK_SETTINGS_PATH (which would
+/// otherwise race when cargo runs tests in parallel).
+fn ensure_backend_port_disjoint_at(settings_path: &std::path::Path, api_port: u16) -> Result<()> {
+    let mut settings: RuntimeSettings = std::fs::read_to_string(settings_path)
+        .ok()
+        .and_then(|d| serde_json::from_str(&d).ok())
+        .unwrap_or_default();
+    let backend_port =
+        parse_backend_port(&settings.llama_server_url).unwrap_or(settings.llama_port);
+    if backend_port == api_port {
+        let new_port = api_port + 1;
+        let new_url = rewrite_backend_port(&settings.llama_server_url, new_port);
+        eprintln!(
+            "[ghost-link] backend port {backend_port} == API port {api_port}; moving backend to {new_port}"
+        );
+        settings.llama_server_url = new_url.clone();
+        settings.llama_port = new_port;
+        save_settings_to(settings_path, &settings);
+        std::env::set_var("GHOSTLINK_LLAMA_SERVER_URL", &new_url);
+    }
+    Ok(())
+}
+
+fn ensure_backend_port_disjoint(api_port: u16) -> Result<()> {
+    ensure_backend_port_disjoint_at(&settings_path(), api_port)
+}
+
 fn start_openai_api_server(port: u16, host: &str) -> Result<()> {
+    ensure_backend_port_disjoint(port)?;
     use axum::{
         extract::{ConnectInfo, Extension, Path, Query, State},
         http::StatusCode,
@@ -17345,7 +17412,6 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&settings_path);
-        std::env::remove_var("GHOSTLINK_SETTINGS_PATH");
         std::env::remove_var("GHOSTLINK_INFERENCE_BACKEND");
         std::env::remove_var("GHOSTLINK_VLLM_BASE_URL");
         std::env::remove_var("GHOSTLINK_VLLM_API_KEY");
@@ -18259,5 +18325,85 @@ mod tests {
                 "truncated",
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod port_collision_tests {
+    use super::*;
+
+    #[test]
+    fn parse_port_ignores_scheme_and_path() {
+        assert_eq!(
+            parse_backend_port("http://127.0.0.1:8080/completion"),
+            Some(8080)
+        );
+        assert_eq!(parse_backend_port("http://localhost:9000/v1"), Some(9000));
+        assert_eq!(parse_backend_port("127.0.0.1:7777"), Some(7777));
+    }
+
+    #[test]
+    fn rewrite_port_preserves_scheme_and_path() {
+        assert_eq!(
+            rewrite_backend_port("http://127.0.0.1:8080/completion", 8081),
+            "http://127.0.0.1:8081/completion"
+        );
+        assert_eq!(
+            rewrite_backend_port("http://localhost:9000/v1", 9001),
+            "http://localhost:9001/v1"
+        );
+        assert_eq!(
+            rewrite_backend_port("127.0.0.1:7777", 7778),
+            "127.0.0.1:7778"
+        );
+    }
+
+    #[test]
+    fn rewrite_is_noop_when_port_matches() {
+        assert_eq!(
+            rewrite_backend_port("http://127.0.0.1:8080/x", 8080),
+            "http://127.0.0.1:8080/x"
+        );
+    }
+
+    #[test]
+    fn guard_does_not_bump_when_ports_differ() {
+        let dir = std::env::temp_dir().join(format!("ghostlink_nobump_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sp = dir.join("settings.json");
+        let s = RuntimeSettings {
+            llama_server_url: "http://127.0.0.1:8081/completion".into(),
+            llama_port: 8081,
+            ..Default::default()
+        };
+        std::fs::write(&sp, serde_json::to_string(&s).unwrap()).unwrap();
+        ensure_backend_port_disjoint_at(&sp, 8080).unwrap();
+        let after: RuntimeSettings =
+            serde_json::from_str(&std::fs::read_to_string(&sp).unwrap()).unwrap();
+        assert_eq!(after.llama_server_url, "http://127.0.0.1:8081/completion");
+        assert_eq!(after.llama_port, 8081);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn guard_bumps_when_ports_collide() {
+        let dir = std::env::temp_dir().join(format!("ghostlink_bump_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sp = dir.join("settings.json");
+        let s = RuntimeSettings {
+            llama_server_url: "http://127.0.0.1:8080/completion".into(),
+            llama_port: 8080,
+            ..Default::default()
+        };
+        std::fs::write(&sp, serde_json::to_string(&s).unwrap()).unwrap();
+        std::env::set_var("GHOSTLINK_SETTINGS_PATH", &sp);
+        let _ = ensure_backend_port_disjoint(8080);
+        let after: RuntimeSettings =
+            serde_json::from_str(&std::fs::read_to_string(&sp).unwrap()).unwrap();
+        assert_eq!(after.llama_server_url, "http://127.0.0.1:8081/completion");
+        assert_eq!(after.llama_port, 8081);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
