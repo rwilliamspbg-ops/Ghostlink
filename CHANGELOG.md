@@ -7,6 +7,16 @@ All notable changes to Ghostlink Studio are documented here.
 
 ## [Unreleased]
 
+## [3.0.0] - 2026-12-13
+
+### Added
+
+- **Backend/API port collision guard** (`crates/ghost-link/src/main.rs`): `ensure_backend_port_disjoint()` runs at the top of `start_openai_api_server()`; when the local llama-server backend port equals the OpenAI API port, it bumps the backend to `api_port + 1`, persists `llama_server_url`/`llama_port`, and updates `GHOSTLINK_LLAMA_SERVER_URL` so the native engine spawns llama-server off the API port. Prevents post-load `localhost:<api_port>` from routing to the plain-HTTP backend instead of the TLS API.
+
+### Fixed
+
+- **Backend/API port collision** — the local llama-server backend was spawned on the same port as the OpenAI API (both default 8080) with no collision guard; after a model load, `localhost:<api_port>` routed to the plain-HTTP backend instead of the TLS API, stalling `/health` and `/api/runtime/*`. The backend is now auto-bumped off the API port.
+
 ### Security
 
 - **RPC TLS trust matrix enforced and fail-closed** (`crates/ghost-link/src/rpc_cluster.rs`, `crates/ghost-link/src/rpc_tls.rs`, `crates/ghost-link/src/main.rs`): the contributor TLS terminator now enforces `rpc_allowed_peers` and live `rpc_shared_secret` admission after the handshake; non-loopback TLS with an incomplete policy refuses to contribute, binds no public RPC port, starts no terminator, and advertises nothing. With TLS enabled, ggml-rpc always binds the internal loopback port and the terminator owns the public port. The coordinator excludes peers whose TLS client-proxy probe fails and recomputes the tensor split; it never falls back to raw plaintext and returns a clear error if every peer fails.

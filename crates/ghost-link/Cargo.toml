@@ -1,6 +1,6 @@
 [package]
 name = "ghost-link"
-version = "2.7.0"
+version = "3.0.0"
 edition = "2021"
 authors = ["Ryan K Williams"]
 description = "CLI and API runtime for Ghostlink, a distributed inference fabric for routing and scheduling custom LLM workloads across heterogeneous hardware."
