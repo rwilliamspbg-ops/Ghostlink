@@ -20,7 +20,7 @@ cuda = []
 rocm = ["ghostlink-core/rocm"]
 
 [dependencies]
-ghostlink-core = { path = "../ghostlink-core", version = "2.7.0" }
+ghostlink-core = { path = "../ghostlink-core", version = "3.0.0" }
 
 # Local date/time for the assistant system prompt
 chrono = "0.4"
