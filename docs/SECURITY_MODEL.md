@@ -59,6 +59,21 @@ This document summarizes current security assumptions for Ghost-Link runtime and
   control, **not mTLS**: the contributor certificate is self-signed and the
   coordinator presents no client certificate, so mutual authentication is
   still open (see Roadmap Notes).
+  **Threat model, stated plainly (issue #646 finding 1, tracked in #649):**
+  the coordinator's RPC TLS client proxy uses a verifier that accepts any
+  self-signed certificate and skips handshake signature verification, and
+  the `rpc_shared_secret` admission handshake is one-way — it proves the
+  *coordinator* holds the secret to the *contributor*, never the reverse.
+  RPC TLS therefore protects against **passive eavesdroppers only**. An
+  active on-path attacker, or a rogue peer discoverable on the LAN, can
+  impersonate a contributor to the coordinator: terminate TLS with any
+  self-signed cert, pass the idle-probe by staying silent, and receive
+  weights/prompts or return poisoned tensor outputs. The IP allowlist and
+  admission handshake narrow but do not close this (any device inside an
+  allowlisted range qualifies). Until mutual admission authentication and
+  certificate pinning land (#649), treat `enable_rpc_tls` as
+  trusted-LAN-only protection, and use a VPN/private network or a
+  terminating proxy with real mutual auth on hostile networks.
 - **ggml-rpc Build Fingerprint Matching & Default Unknown Exclusion**:
   `rpc_cluster::discover_rpc_peers` and `evaluate_peer` enforce matching `llama.cpp`
   build fingerprints (`rpc_build_id`). By default, peers with unknown or missing build
@@ -212,6 +227,7 @@ This document summarizes current security assumptions for Ghost-Link runtime and
 - UDP flooding / valid-datagram exhaustion of the bounded replay cache or CPU (no rate limiting).
 - Token leakage or weak token management for authenticated transport.
 - MITM/tampering on networks where integrity and confidentiality controls are insufficient.
+- Active MITM / rogue-contributor impersonation toward the **coordinator**: RPC TLS certificate acceptance is currently pin-less and the admission handshake authenticates only the coordinator to contributors, so a LAN-present attacker can pose as a contributor and feed poisoned tensor outputs (mitigation and design tracked in #649; until then, trusted-LAN/VPN scope only).
 - Mixed TLS/non-TLS clusters: peers or loads may be excluded or fail closed rather than silently downgrade; operational/config complexity.
 - Environment-dependent performance baselines causing noisy deployment decisions.
 
@@ -226,7 +242,7 @@ This document summarizes current security assumptions for Ghost-Link runtime and
 
 3. Transport protection:
 - Use `enable_rpc_tls` for non-loopback RPC, with both `rpc_allowed_peers` and `rpc_shared_secret` set; the terminator fails closed if either is missing.
-- RPC TLS is one-way (self-signed contributor cert, no client certificate) plus HMAC admission. mTLS between fabric nodes remains the open item for mutual authentication; use a VPN/private network or a terminating proxy where mutual auth is required.
+- RPC TLS is one-way (self-signed contributor cert, no client certificate) plus HMAC admission, and the coordinator accepts any contributor cert: it protects against passive eavesdroppers only, not active MITM or rogue contributors (#646 finding 1). Mutual admission authentication + certificate pinning is tracked in #649; until it ships, use a VPN/private network or a terminating proxy where mutual auth is required.
 - The API server's own PQC-hybrid TLS (see Current Controls above) is real and available today; mTLS between fabric nodes themselves is still the open item.
 
 4. Observability and audit:
