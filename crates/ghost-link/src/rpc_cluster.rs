@@ -120,33 +120,59 @@ const RPC_MAC_LEN: usize = 32; // HMAC-SHA256 output size
 /// (issue #646). The v2 MAC binds the handshake to the dialed endpoint and
 /// a role tag, so a MAC produced for one endpoint never verifies at
 /// another, and MACs from other protocols/roles can't be replayed here.
-const RPC_ADMISSION_CONTEXT_V2: &[u8] = b"ghostlink-rpc-admission-v2";
-
 /// Role tag mixed into the admission MAC. Only the dialing side (the
 /// coordinator, via `admit_via_secret`) produces a MAC in this handshake,
 /// but the tag is included so that if a mutual handshake is added later,
 /// each direction's MAC is cryptographically distinct (issue #646).
 const RPC_ADMISSION_ROLE_CLIENT: &[u8] = b"client";
 
-/// Builds the keyed HMAC state for the v2 admission handshake, shared by
-/// the server-side verifier and the client-side producer so the two can
-/// never drift. Every field is length-prefixed so no combination of values
-/// can encode another combination's MAC input. HMAC accepts a key of any
-/// length per RFC 2104 (long keys are hashed down internally), so this
-/// never fails in practice.
+// --- v3 mutual, certificate-bound admission (#649) ---
+const RPC_ADMISSION_CONTEXT_V3: &[u8] = b"ghostlink-rpc-admission-v3";
+const RPC_ADMISSION_ROLE_SERVER: &[u8] = b"server";
+
+/// Path to the contributor's TLS certificate, presented during the v3 mutual
+/// admission handshake so the coordinator can pin it (#649). This is the same
+/// file the contributor's TLS terminator writes/uses by default
+/// (`rpc_tls_cert.pem` in the working directory — see main.rs contributor
+/// startup), so the cert presented on the auth port is the cert the TLS
+/// connection presents. If a configurable cert path is ever introduced, it
+/// must be threaded to the auth port so the two stay identical; otherwise the
+/// pin would not match the TLS cert and the peer would be rejected (fail
+/// closed, but broken) — do not introduce a custom cert path without
+/// threading it here.
+const RPC_AUTH_CERT_PATH: &str = "rpc_tls_cert.pem";
+
+/// Builds the keyed HMAC state for the v3 admission handshake (#649). v3 is
+/// MUTUAL and certificate-bound: both sides prove knowledge of the secret and
+/// the contributor's TLS certificate is bound into both MACs, so the
+/// coordinator learns a secret-authenticated pin for the peer. Every field is
+/// length-prefixed (no ambiguity) and both endpoints are included so the
+/// transcript is identical on both sides for a direct connection. HMAC accepts
+/// a key of any length per RFC 2104.
 ///
-/// `endpoint` is the auth-port socket address **as dialed** — the client
-/// binds the address it connected to, and the server binds its own
-/// `local_addr()` for the accepted connection. A relayed challenge fails
-/// verification because the two endpoints differ.
-fn admission_mac_state(secret: &str, nonce: &[u8], endpoint: &SocketAddr) -> HmacSha256 {
+/// `client_ep`/`server_ep` are the two endpoints as the respective sides see
+/// them; for a direct connection they agree (client's source == server's
+/// peer view, and the dialed address == the server's local address). A relayed
+/// or cross-endpoint handshake fails verification (issue #646 finding 2).
+fn admission_mac_state_v3(
+    secret: &str,
+    role: &[u8],
+    client_ep: &SocketAddr,
+    server_ep: &SocketAddr,
+    nonce_s: &[u8],
+    nonce_c: &[u8],
+    cert_der: &[u8],
+) -> HmacSha256 {
     let mut mac = HmacSha256::new_from_slice(secret.as_bytes())
         .expect("HMAC-SHA256 accepts a key of any length, per RFC 2104");
     for field in [
-        RPC_ADMISSION_CONTEXT_V2,
-        RPC_ADMISSION_ROLE_CLIENT,
-        endpoint.to_string().as_bytes(),
-        nonce,
+        RPC_ADMISSION_CONTEXT_V3,
+        role,
+        client_ep.to_string().as_bytes(),
+        server_ep.to_string().as_bytes(),
+        nonce_s,
+        nonce_c,
+        cert_der,
     ] {
         mac.update(&(field.len() as u64).to_be_bytes());
         mac.update(field);
@@ -154,28 +180,41 @@ fn admission_mac_state(secret: &str, nonce: &[u8], endpoint: &SocketAddr) -> Hma
     mac
 }
 
-/// Computes the v2 endpoint-bound admission MAC for `endpoint`.
-fn compute_admission_mac(secret: &str, nonce: &[u8], endpoint: &SocketAddr) -> Vec<u8> {
-    admission_mac_state(secret, nonce, endpoint)
-        .finalize()
-        .into_bytes()
-        .to_vec()
+/// Reads one length-prefixed frame (u32 BE length || payload) from `stream`.
+async fn read_frame(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let mut len = [0u8; 4];
+    stream.read_exact(&mut len).await?;
+    let len = u32::from_be_bytes(len) as usize;
+    let mut buf = vec![0u8; len];
+    stream.read_exact(&mut buf).await?;
+    Ok(buf)
 }
 
-/// Constant-time verification of a received admission MAC via
-/// `Mac::verify_slice`, matching `discovery.rs`'s existing practice. The v1
-/// code compared `Vec<u8> == [u8; 32]`, which short-circuits on the first
-/// differing byte and leaks MAC-prefix agreement through timing (issue #646
-/// finding 2).
-fn verify_admission_mac(
-    secret: &str,
-    nonce: &[u8],
-    endpoint: &SocketAddr,
-    response: &[u8],
-) -> bool {
-    admission_mac_state(secret, nonce, endpoint)
-        .verify_slice(response)
-        .is_ok()
+/// Per-step write with the auth-handshake timeout (server side).
+async fn timeout_write(stream: &mut TcpStream, buf: &[u8]) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    match tokio::time::timeout(RPC_AUTH_HANDSHAKE_TIMEOUT, stream.write_all(buf)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "auth write timeout",
+        )),
+    }
+}
+
+/// Per-step read with the auth-handshake timeout (server side).
+async fn timeout_read(stream: &mut TcpStream, buf: &mut [u8]) -> std::io::Result<()> {
+    use tokio::io::AsyncReadExt;
+    match tokio::time::timeout(RPC_AUTH_HANDSHAKE_TIMEOUT, stream.read_exact(buf)).await {
+        Ok(Ok(_)) => Ok(()), // read_exact returns bytes-read; discard
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "auth read timeout",
+        )),
+    }
 }
 
 static RPC_ADMISSIONS: OnceLock<Arc<Mutex<HashMap<IpAddr, Instant>>>> = OnceLock::new();
@@ -214,6 +253,35 @@ pub(crate) fn is_admitted(ip: &IpAddr) -> bool {
     let now = Instant::now();
     guard.retain(|_, expiry| admission_is_valid(*expiry, now));
     guard.contains_key(ip)
+}
+
+type PeerPinRegistry = Arc<Mutex<HashMap<IpAddr, Vec<u8>>>>;
+
+static RPC_PEER_PINS: OnceLock<PeerPinRegistry> = OnceLock::new();
+
+fn peer_pins_registry() -> PeerPinRegistry {
+    RPC_PEER_PINS
+        .get_or_init(|| Arc::new(Mutex::new(HashMap::new())))
+        .clone()
+}
+
+/// Records the TLS certificate (DER) the coordinator pinned for `ip` during a
+/// successful v3 mutual admission (#649). The TLS client proxy trusts only
+/// this cert when proxying to `ip`; no pin means the peer is not proxied
+/// (fail closed). `pub(crate)` so tests can seed/inspect pins.
+pub(crate) fn store_peer_pin(ip: IpAddr, cert_der: Vec<u8>) {
+    let registry = peer_pins_registry();
+    let mut guard = registry.lock().unwrap_or_else(|p| p.into_inner());
+    guard.insert(ip, cert_der);
+}
+
+/// The pinned TLS cert (DER) for `ip`, if a v3 admission captured one.
+pub(crate) fn peer_pin(ip: &IpAddr) -> Option<Vec<u8>> {
+    peer_pins_registry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(ip)
+        .cloned()
 }
 
 /// Pure gating decision for one inbound proxy connection, split out from
@@ -1263,13 +1331,24 @@ async fn run_rpc_auth_port(addr: SocketAddr, secret: String) -> std::io::Result<
         "rpc_cluster: RPC auth-port listener on {addr} (rpc_shared_secret configured, \
          RPC_ADMISSION_TTL={RPC_ADMISSION_TTL:?})"
     );
-    serve_rpc_auth_port(listener, secret).await
+    // Load the TLS cert to present + bind in the v3 handshake. If it can't be
+    // read, pass an empty cert so handshakes fail closed (no admission) rather
+    // than presenting nothing or falling back to insecure. Same file the
+    // contributor's TLS terminator uses by default (RPC_AUTH_CERT_PATH), so the
+    // pinned cert matches the TLS cert (#649).
+    let cert_der =
+        crate::rpc_tls::read_cert_der(std::path::Path::new(RPC_AUTH_CERT_PATH)).unwrap_or_default();
+    serve_rpc_auth_port(listener, secret, cert_der).await
 }
 
 /// Accept loop shared by `run_rpc_auth_port` and its tests — mirrors
 /// `serve_rpc_allowlist_proxy`'s split for the same reason (tests bind an
 /// ephemeral loopback port themselves, avoiding a bind/rebind race).
-async fn serve_rpc_auth_port(listener: TcpListener, secret: String) -> std::io::Result<()> {
+async fn serve_rpc_auth_port(
+    listener: TcpListener,
+    secret: String,
+    cert_der: Vec<u8>,
+) -> std::io::Result<()> {
     loop {
         let (stream, peer_addr) = match listener.accept().await {
             Ok(pair) => pair,
@@ -1279,8 +1358,9 @@ async fn serve_rpc_auth_port(listener: TcpListener, secret: String) -> std::io::
             }
         };
         let secret = secret.clone();
+        let cert_der = cert_der.clone();
         tokio::spawn(async move {
-            match handle_auth_handshake(stream, &secret).await {
+            match handle_auth_handshake(stream, &secret, &cert_der).await {
                 Ok(true) => {
                     admit_peer(peer_addr.ip());
                     tracing::info!("rpc_cluster: admitted RPC peer {}", peer_addr.ip());
@@ -1303,54 +1383,87 @@ async fn serve_rpc_auth_port(listener: TcpListener, secret: String) -> std::io::
     }
 }
 
-/// One handshake, server side: send a fresh random nonce, read back the
-/// client's endpoint-bound v2 admission MAC, and verify it in constant time
-/// against this listener's own local endpoint (the address as dialed). A MAC
-/// relayed from a handshake at a different endpoint fails verification even
-/// with the correct secret and nonce (issue #646 finding 2). Returns
-/// `Ok(true/false)` for a completed handshake (match or mismatch) so the
-/// caller can log each case at the right severity; `Err` only for a real
-/// I/O or timeout failure. Never logs the secret, nonce, or MAC.
-async fn handle_auth_handshake(mut stream: TcpStream, secret: &str) -> std::io::Result<bool> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+/// One handshake, server side (v3, #649): send nonce_S, read nonce_C, present
+/// the TLS certificate (DER) with mac_S binding it (role=server, both
+/// endpoints, both nonces, cert), read the client's mac_C and verify it in
+/// constant time (role=client). MUTUAL: both sides prove the secret and the
+/// cert is bound, so the coordinator learns a secret-authenticated pin; on
+/// success the client IP is admitted (the caller admits when this returns
+/// true). Fails closed (Ok(false)) on any MAC mismatch or endpoint
+/// disagreement. Never logs the secret, nonces, MAC, or cert.
+async fn handle_auth_handshake(
+    mut stream: TcpStream,
+    secret: &str,
+    cert_der: &[u8],
+) -> std::io::Result<bool> {
+    use tokio::io::AsyncWriteExt;
 
-    // The endpoint the client dialed, as seen from this accepted connection.
-    // Binding the MAC to it is what makes the challenge-relay attack fail:
-    // a coordinator tricked into dialing the attacker computes its MAC for
-    // the *attacker's* endpoint, which never verifies here.
+    // Fail closed if we have no TLS cert to present/bind (#649): never admit
+    // without a cert, and never present an empty one.
+    if cert_der.is_empty() {
+        return Ok(false);
+    }
+
     let local_endpoint = stream.local_addr()?;
+    let peer_endpoint = stream.peer_addr()?;
 
-    let nonce: [u8; RPC_NONCE_LEN] = rand::random();
-    tokio::time::timeout(RPC_AUTH_HANDSHAKE_TIMEOUT, stream.write_all(&nonce))
-        .await
-        .map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out sending nonce")
-        })??;
+    let nonce_s: [u8; RPC_NONCE_LEN] = rand::random();
+    timeout_write(&mut stream, &nonce_s).await?;
+    let mut nonce_c = [0u8; RPC_NONCE_LEN];
+    timeout_read(&mut stream, &mut nonce_c).await?;
 
-    let mut response = [0u8; RPC_MAC_LEN];
-    tokio::time::timeout(RPC_AUTH_HANDSHAKE_TIMEOUT, stream.read_exact(&mut response))
-        .await
-        .map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out reading MAC")
-        })??;
+    // mac_S binds our cert, both endpoints, both nonces, role=server.
+    let mac_s = admission_mac_state_v3(
+        secret,
+        RPC_ADMISSION_ROLE_SERVER,
+        &peer_endpoint,
+        &local_endpoint,
+        &nonce_s,
+        &nonce_c,
+        cert_der,
+    )
+    .finalize()
+    .into_bytes();
 
-    let matched = verify_admission_mac(secret, &nonce, &local_endpoint, &response);
+    // Send cert_len || cert || mac_S as one framed message.
+    let mut msg = Vec::with_capacity(4 + cert_der.len() + RPC_MAC_LEN);
+    msg.extend_from_slice(&(cert_der.len() as u32).to_be_bytes());
+    msg.extend_from_slice(cert_der);
+    msg.extend_from_slice(&mac_s);
+    let mut framed = Vec::with_capacity(4 + msg.len());
+    framed.extend_from_slice(&(msg.len() as u32).to_be_bytes());
+    framed.extend_from_slice(&msg);
+    timeout_write(&mut stream, &framed).await?;
+
+    let mut mac_c = [0u8; RPC_MAC_LEN];
+    timeout_read(&mut stream, &mut mac_c).await?;
+
+    let matched = admission_mac_state_v3(
+        secret,
+        RPC_ADMISSION_ROLE_CLIENT,
+        &peer_endpoint,
+        &local_endpoint,
+        &nonce_s,
+        &nonce_c,
+        cert_der,
+    )
+    .verify_slice(&mac_c)
+    .is_ok();
 
     let ack = [u8::from(matched)];
-    // Best-effort ack — if the client already hung up, the outcome (and the
-    // admission it may have already triggered) is unaffected either way.
     let _ = tokio::time::timeout(RPC_AUTH_HANDSHAKE_TIMEOUT, stream.write_all(&ack)).await;
-
     Ok(matched)
 }
 
-/// Attempts the RPC-auth handshake against `peer_ip`'s auth port (derived
-/// from `peer_rpc_port`), proving this node holds `secret`. Best-effort:
-/// any failure (peer doesn't have the auth port running — no
-/// `rpc_shared_secret` configured there, wrong secret, timeout) returns
-/// `false` rather than propagating an error, matching
-/// `discover_rpc_peers`'s existing "warn and exclude this peer, don't fail
-/// the whole request" pattern for build-mismatch/low-health peers.
+/// Attempts the v3 mutual, certificate-bound RPC-auth handshake against
+/// `peer_ip`'s auth port (derived from `peer_rpc_port`), proving this node
+/// holds `secret` AND verifying the peer's TLS certificate (pinning it on
+/// success). Best-effort: any failure (peer doesn't have the auth port
+/// running — no `rpc_shared_secret` configured there, wrong secret, cert
+/// mismatch, timeout) returns `false` rather than propagating an error,
+/// matching `discover_rpc_peers`'s existing "warn and exclude this peer,
+/// don't fail the whole request" pattern. On success the peer's TLS cert is
+/// stored as the pin the TLS client proxy will require (fail-closed).
 pub async fn admit_via_secret(peer_ip: IpAddr, peer_rpc_port: u16, secret: &str) -> bool {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -1358,37 +1471,90 @@ pub async fn admit_via_secret(peer_ip: IpAddr, peer_rpc_port: u16, secret: &str)
 
     let attempt = async {
         let mut stream = TcpStream::connect(auth_addr).await?;
-        let mut nonce = [u8::default(); RPC_NONCE_LEN];
-        stream.read_exact(&mut nonce).await?;
-        // v2 admission MAC, bound to the endpoint we actually dialed — the
-        // contributor verifies against its own local endpoint, so a MAC
-        // relayed to/from a different endpoint never verifies (issue #646).
-        let mac = compute_admission_mac(secret, &nonce, &auth_addr);
-        stream.write_all(&mac).await?;
+        let peer_endpoint = stream.local_addr()?;
+        let mut nonce_s = [0u8; RPC_NONCE_LEN];
+        stream.read_exact(&mut nonce_s).await?;
+        let nonce_c: [u8; RPC_NONCE_LEN] = rand::random();
+        stream.write_all(&nonce_c).await?;
+
+        // Read the peer's framed cert+mac_S and verify mac_S (role=server,
+        // bound to the cert and both endpoints).
+        let msg = read_frame(&mut stream).await?;
+        if msg.len() < 4 {
+            return Ok::<bool, std::io::Error>(false);
+        }
+        let cert_len = u32::from_be_bytes([msg[0], msg[1], msg[2], msg[3]]) as usize;
+        if msg.len() < 4 + cert_len + RPC_MAC_LEN {
+            return Ok::<bool, std::io::Error>(false);
+        }
+        let cert_der = &msg[4..4 + cert_len];
+        let mac_s = &msg[4 + cert_len..4 + cert_len + RPC_MAC_LEN];
+        if cert_der.is_empty() {
+            return Ok::<bool, std::io::Error>(false);
+        }
+
+        let mac_s_ok = admission_mac_state_v3(
+            secret,
+            RPC_ADMISSION_ROLE_SERVER,
+            &peer_endpoint,
+            &auth_addr,
+            &nonce_s,
+            &nonce_c,
+            cert_der,
+        )
+        .verify_slice(mac_s)
+        .is_ok();
+        if !mac_s_ok {
+            // Fail closed: drop the stream (server won't admit) and store no
+            // pin. A wrong secret or MITM never yields a pin (#649).
+            return Ok::<bool, std::io::Error>(false);
+        }
+
+        // Compute + send mac_C (role=client) and require the server's ack.
+        let mac_c = admission_mac_state_v3(
+            secret,
+            RPC_ADMISSION_ROLE_CLIENT,
+            &peer_endpoint,
+            &auth_addr,
+            &nonce_s,
+            &nonce_c,
+            cert_der,
+        )
+        .finalize()
+        .into_bytes();
+        stream.write_all(&mac_c).await?;
         let mut ack = [0u8; 1];
         stream.read_exact(&mut ack).await?;
-        Ok::<bool, std::io::Error>(ack[0] == 1)
+        if ack[0] == 1 {
+            // Pin the peer's TLS cert so the client proxy requires exactly it.
+            store_peer_pin(peer_ip, cert_der.to_vec());
+            Ok::<bool, std::io::Error>(true)
+        } else {
+            Ok::<bool, std::io::Error>(false)
+        }
     };
 
     match tokio::time::timeout(RPC_AUTH_CLIENT_TIMEOUT, attempt).await {
         Ok(Ok(true)) => true,
         Ok(Ok(false)) => {
             tracing::warn!(
-                "rpc_cluster: RPC peer {peer_ip} rejected our rpc_shared_secret \u{2014} \
-                 excluding it from this distributed-inference request"
+                "rpc_cluster: RPC peer {peer_ip} rejected our rpc_shared_secret or \
+                 cert pin (v3) \u{2014} excluding it from this \
+                 distributed-inference request"
             );
             false
         }
         Ok(Err(err)) => {
             tracing::warn!(
-                "rpc_cluster: could not complete RPC auth handshake with {peer_ip}: {err} \
-                 \u{2014} excluding it from this distributed-inference request"
+                "rpc_cluster: could not complete v3 RPC auth handshake with \
+                 {peer_ip}: {err} \u{2014} excluding it from this \
+                 distributed-inference request"
             );
             false
         }
         Err(_) => {
             tracing::warn!(
-                "rpc_cluster: RPC auth handshake with {peer_ip} timed out after \
+                "rpc_cluster: v3 RPC auth handshake with {peer_ip} timed out after \
                  {RPC_AUTH_CLIENT_TIMEOUT:?} \u{2014} excluding it from this \
                  distributed-inference request"
             );
@@ -2785,106 +2951,286 @@ mod tests {
         assert!(!is_admitted(&ip));
     }
 
+    /// Generates a fresh self-signed cert DER for tests (unique temp dir per
+    /// call so parallel tests don't share a file).
+    fn test_cert_der() -> Vec<u8> {
+        static COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "rpc-auth-cert-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("create test cert dir");
+        let cert_path = dir.join("cert.pem");
+        let key_path = dir.join("key.pem");
+        crate::rpc_tls::generate_self_signed_cert(
+            &cert_path,
+            &key_path,
+            vec!["localhost".to_string()],
+        )
+        .expect("test cert generation");
+        let der = crate::rpc_tls::read_cert_der(&cert_path).expect("read test cert der");
+        let _ = std::fs::remove_dir_all(&dir);
+        der
+    }
+
+    /// Computes a v3 MAC over the full transcript (test helper).
+    fn v3_mac(
+        secret: &str,
+        role: &[u8],
+        client_ep: &SocketAddr,
+        server_ep: &SocketAddr,
+        nonce_s: &[u8],
+        nonce_c: &[u8],
+        cert: &[u8],
+    ) -> Vec<u8> {
+        super::admission_mac_state_v3(secret, role, client_ep, server_ep, nonce_s, nonce_c, cert)
+            .finalize()
+            .into_bytes()
+            .to_vec()
+    }
+
+    /// Verifies a v3 MAC (test helper).
+    #[allow(clippy::too_many_arguments)]
+    fn v3_verify(
+        secret: &str,
+        role: &[u8],
+        client_ep: &SocketAddr,
+        server_ep: &SocketAddr,
+        nonce_s: &[u8],
+        nonce_c: &[u8],
+        cert: &[u8],
+        mac: &[u8],
+    ) -> bool {
+        super::admission_mac_state_v3(secret, role, client_ep, server_ep, nonce_s, nonce_c, cert)
+            .verify_slice(mac)
+            .is_ok()
+    }
+
+    /// Performs a v3 client handshake against `addr`, returning (ack, cert_der
+    /// received). `server_ep_override` lets a test bind the client MAC to a
+    /// different server endpoint (relay simulation). Mirrors the production
+    /// client wire exchange but can inspect the ack and cert.
+    async fn v3_client_exchange(
+        addr: SocketAddr,
+        secret: &str,
+        server_ep_override: Option<SocketAddr>,
+    ) -> (u8, Vec<u8>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let peer_endpoint = stream.local_addr().unwrap();
+        let mut nonce_s = [0u8; RPC_NONCE_LEN];
+        stream.read_exact(&mut nonce_s).await.unwrap();
+        let nonce_c: [u8; RPC_NONCE_LEN] = rand::random();
+        stream.write_all(&nonce_c).await.unwrap();
+        let msg = super::read_frame(&mut stream).await.unwrap();
+        let cert_len = u32::from_be_bytes([msg[0], msg[1], msg[2], msg[3]]) as usize;
+        let cert_der = msg[4..4 + cert_len].to_vec();
+        let server_ep = server_ep_override.unwrap_or(addr);
+        let mac_c = v3_mac(
+            secret,
+            RPC_ADMISSION_ROLE_CLIENT,
+            &peer_endpoint,
+            &server_ep,
+            &nonce_s,
+            &nonce_c,
+            &cert_der,
+        );
+        stream.write_all(&mac_c).await.unwrap();
+        let mut ack = [0u8; 1];
+        stream.read_exact(&mut ack).await.unwrap();
+        (ack[0], cert_der)
+    }
+
     #[test]
-    fn admission_mac_is_deterministic_and_binds_secret_nonce_and_endpoint() {
-        let nonce: [u8; RPC_NONCE_LEN] = std::array::from_fn(|idx| (idx as u8) ^ 0xA5);
-        let endpoint: SocketAddr = "198.51.100.7:52052".parse().unwrap();
-        let a = compute_admission_mac("secret-a", &nonce, &endpoint);
-        let b = compute_admission_mac("secret-a", &nonce, &endpoint);
-        let c = compute_admission_mac("secret-b", &nonce, &endpoint);
-        let other_nonce: [u8; RPC_NONCE_LEN] =
+    fn admission_mac_v3_is_deterministic_and_binds_secret_nonces_endpoints_cert() {
+        let nonce_s: [u8; RPC_NONCE_LEN] = std::array::from_fn(|idx| (idx as u8) ^ 0xA5);
+        let nonce_c: [u8; RPC_NONCE_LEN] =
             std::array::from_fn(|idx| (idx as u8).wrapping_add(0x33));
-        let d = compute_admission_mac("secret-a", &other_nonce, &endpoint);
-        let other_endpoint: SocketAddr = "198.51.100.7:52053".parse().unwrap();
-        let e = compute_admission_mac("secret-a", &nonce, &other_endpoint);
-        let other_ip_endpoint: SocketAddr = "198.51.100.8:52052".parse().unwrap();
-        let g = compute_admission_mac("secret-a", &nonce, &other_ip_endpoint);
+        let cert: &[u8] = b"fake-cert-der";
+        let other_cert: &[u8] = b"other-cert-der";
+        let client_ep: SocketAddr = "198.51.100.7:52052".parse().unwrap();
+        let server_ep: SocketAddr = "198.51.100.7:52052".parse().unwrap();
+        let a = v3_mac(
+            "secret-a",
+            RPC_ADMISSION_ROLE_CLIENT,
+            &client_ep,
+            &server_ep,
+            &nonce_s,
+            &nonce_c,
+            cert,
+        );
+        let b = v3_mac(
+            "secret-a",
+            RPC_ADMISSION_ROLE_CLIENT,
+            &client_ep,
+            &server_ep,
+            &nonce_s,
+            &nonce_c,
+            cert,
+        );
+        let c = v3_mac(
+            "secret-b",
+            RPC_ADMISSION_ROLE_CLIENT,
+            &client_ep,
+            &server_ep,
+            &nonce_s,
+            &nonce_c,
+            cert,
+        );
+        let other_ns: [u8; RPC_NONCE_LEN] =
+            std::array::from_fn(|idx| (idx as u8).wrapping_add(0x11));
+        let d = v3_mac(
+            "secret-a",
+            RPC_ADMISSION_ROLE_CLIENT,
+            &client_ep,
+            &server_ep,
+            &other_ns,
+            &nonce_c,
+            cert,
+        );
+        let other_nc: [u8; RPC_NONCE_LEN] =
+            std::array::from_fn(|idx| (idx as u8).wrapping_add(0x22));
+        let e = v3_mac(
+            "secret-a",
+            RPC_ADMISSION_ROLE_CLIENT,
+            &client_ep,
+            &server_ep,
+            &nonce_s,
+            &other_nc,
+            cert,
+        );
+        let other_ep: SocketAddr = "198.51.100.7:52053".parse().unwrap();
+        let f = v3_mac(
+            "secret-a",
+            RPC_ADMISSION_ROLE_CLIENT,
+            &client_ep,
+            &other_ep,
+            &nonce_s,
+            &nonce_c,
+            cert,
+        );
+        let g = v3_mac(
+            "secret-a",
+            RPC_ADMISSION_ROLE_CLIENT,
+            &client_ep,
+            &server_ep,
+            &nonce_s,
+            &nonce_c,
+            other_cert,
+        );
+        let h = v3_mac(
+            "secret-a",
+            RPC_ADMISSION_ROLE_SERVER,
+            &client_ep,
+            &server_ep,
+            &nonce_s,
+            &nonce_c,
+            cert,
+        );
 
         assert_eq!(a, b, "same inputs must produce the same MAC");
         assert_ne!(a, c, "different secret must change the MAC");
-        assert_ne!(a, d, "different nonce must change the MAC");
-        assert_ne!(a, e, "different endpoint port must change the MAC");
-        assert_ne!(a, g, "different endpoint IP must change the MAC");
+        assert_ne!(a, d, "different nonce_S must change the MAC");
+        assert_ne!(a, e, "different nonce_C must change the MAC");
+        assert_ne!(a, f, "different server endpoint must change the MAC");
+        assert_ne!(a, g, "different cert must change the MAC");
+        assert_ne!(a, h, "different role must change the MAC");
         assert_eq!(a.len(), RPC_MAC_LEN);
         assert!(
-            verify_admission_mac("secret-a", &nonce, &endpoint, &a),
-            "verification must accept a MAC for the same endpoint"
+            v3_verify(
+                "secret-a",
+                RPC_ADMISSION_ROLE_CLIENT,
+                &client_ep,
+                &server_ep,
+                &nonce_s,
+                &nonce_c,
+                cert,
+                &a
+            ),
+            "verification must accept the correct MAC"
         );
         assert!(
-            !verify_admission_mac("secret-a", &nonce, &other_endpoint, &a),
+            !v3_verify(
+                "secret-a",
+                RPC_ADMISSION_ROLE_CLIENT,
+                &client_ep,
+                &other_ep,
+                &nonce_s,
+                &nonce_c,
+                cert,
+                &a
+            ),
             "verification must reject a MAC bound to a different endpoint"
+        );
+        assert!(
+            !v3_verify(
+                "secret-a",
+                RPC_ADMISSION_ROLE_CLIENT,
+                &client_ep,
+                &server_ep,
+                &nonce_s,
+                &nonce_c,
+                other_cert,
+                &a
+            ),
+            "verification must reject a different cert"
         );
     }
 
     #[tokio::test]
-    async fn auth_handshake_admits_correct_secret_and_rejects_wrong_secret() {
-        // Talks to `serve_rpc_auth_port` directly via the same raw
-        // handshake primitives `admit_via_secret` uses internally, rather
-        // than through `admit_via_secret` itself — that function derives
-        // the auth port from `peer_rpc_port + RPC_AUTH_PORT_OFFSET`, and an
-        // ephemeral (`:0`) bind here has no such fixed relationship to
-        // exercise. `admit_via_secret_applies_the_auth_port_offset_and_admits_on_match`
-        // below covers that offset math end-to-end instead.
+    async fn auth_handshake_v3_mutual_cert_bound_admits() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let auth_addr = listener.local_addr().unwrap();
-        tokio::spawn(serve_rpc_auth_port(listener, "correct-horse".to_string()));
+        let cert_der = test_cert_der();
+        tokio::spawn(serve_rpc_auth_port(
+            listener,
+            "correct-horse".to_string(),
+            cert_der.clone(),
+        ));
 
-        let mut client = TcpStream::connect(auth_addr).await.unwrap();
-        let mut nonce = [u8::default(); RPC_NONCE_LEN];
-        client.read_exact(&mut nonce).await.unwrap();
-        let correct_mac = compute_admission_mac("correct-horse", &nonce, &auth_addr);
-        client.write_all(&correct_mac).await.unwrap();
-        let mut ack = [0u8; 1];
-        client.read_exact(&mut ack).await.unwrap();
-        assert_eq!(
-            ack[0], 1,
-            "the correct secret must be acknowledged as a match"
+        // Correct secret + peer presenting its cert -> acknowledged, admitted,
+        // and the peer's TLS cert is what the coordinator would pin.
+        let (ack, got_cert) = v3_client_exchange(auth_addr, "correct-horse", None).await;
+        assert_eq!(ack, 1, "correct secret must be acknowledged as a match");
+        assert_eq!(got_cert, cert_der, "peer must present its TLS cert");
+        assert!(
+            is_admitted(&auth_addr.ip()),
+            "correct secret must be admitted"
         );
 
-        let mut client2 = TcpStream::connect(auth_addr).await.unwrap();
-        let mut nonce2 = [u8::default(); RPC_NONCE_LEN];
-        client2.read_exact(&mut nonce2).await.unwrap();
-        let wrong_mac = compute_admission_mac("totally-wrong", &nonce2, &auth_addr);
-        client2.write_all(&wrong_mac).await.unwrap();
-        let mut ack2 = [0u8; 1];
-        client2.read_exact(&mut ack2).await.unwrap();
+        // Wrong secret -> rejected (mutual: the peer cannot prove the secret).
+        let (ack2, _) = v3_client_exchange(auth_addr, "totally-wrong", None).await;
         assert_eq!(
-            ack2[0], 0,
+            ack2, 0,
             "a wrong secret must not be acknowledged as a match"
         );
     }
 
     #[tokio::test]
-    async fn auth_handshake_rejects_relayed_mac_bound_to_a_different_endpoint() {
-        // Issue #646 finding 2 (challenge-relay attack): an attacker who
-        // gets a coordinator to run `admit_via_secret` against the
-        // attacker's own address can relay the victim contributor's nonce
-        // to the coordinator and forward the coordinator's MAC back. With
-        // the v1 MAC (bare nonce only) that forwarded MAC verified and the
-        // attacker gained admission without knowing the secret. The v2 MAC
-        // binds the dialed endpoint, so the coordinator's MAC — computed
-        // for the *attacker's* endpoint — must be rejected by the victim,
-        // even with the correct secret and the victim's real nonce.
+    async fn auth_handshake_v3_rejects_relayed_mac_bound_to_different_endpoint() {
+        // Issue #646 finding 2 (challenge-relay), now in v3: a MAC bound to a
+        // different endpoint than the one the server sees must be rejected,
+        // even with the correct secret and the peer's real cert. v3 binds both
+        // endpoints AND the cert into the MAC, so a relayed/re-endpoinited MAC
+        // fails verification (fail closed).
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let victim_auth_addr = listener.local_addr().unwrap();
-        tokio::spawn(serve_rpc_auth_port(listener, "correct-horse".to_string()));
+        let cert_der = test_cert_der();
+        tokio::spawn(serve_rpc_auth_port(
+            listener,
+            "correct-horse".to_string(),
+            cert_der,
+        ));
 
-        // The endpoint the attacker would have the coordinator dial.
         let attacker_endpoint: SocketAddr = "198.51.100.66:52052".parse().unwrap();
-
-        let mut client = TcpStream::connect(victim_auth_addr).await.unwrap();
-        let mut nonce = [u8::default(); RPC_NONCE_LEN];
-        client.read_exact(&mut nonce).await.unwrap();
-        // Exactly what the relayed coordinator would send back: a MAC under
-        // the real secret, over the victim's real nonce, but bound to the
-        // endpoint the coordinator was tricked into dialing.
-        let relayed_mac = compute_admission_mac("correct-horse", &nonce, &attacker_endpoint);
-        client.write_all(&relayed_mac).await.unwrap();
-        let mut ack = [0u8; 1];
-        client.read_exact(&mut ack).await.unwrap();
+        // The coordinator was tricked into dialing the attacker; its MAC is
+        // bound to the attacker's endpoint, which the victim server must reject.
+        let (ack, _) =
+            v3_client_exchange(victim_auth_addr, "correct-horse", Some(attacker_endpoint)).await;
         assert_eq!(
-            ack[0], 0,
-            "a MAC bound to a different endpoint must be rejected (challenge relay)"
+            ack, 0,
+            "a v3 MAC bound to a different endpoint must be rejected (challenge relay)"
         );
     }
 
@@ -2900,7 +3246,12 @@ mod tests {
             Ok(l) => l,
             Err(_) => return, // port already in use on this host; not this test's concern
         };
-        tokio::spawn(serve_rpc_auth_port(listener, "cluster-secret".to_string()));
+        let cert_der = test_cert_der();
+        tokio::spawn(serve_rpc_auth_port(
+            listener,
+            "cluster-secret".to_string(),
+            cert_der,
+        ));
 
         let ok =
             admit_via_secret(IpAddr::V4(Ipv4Addr::LOCALHOST), rpc_port, "cluster-secret").await;
@@ -2911,6 +3262,75 @@ mod tests {
         assert!(is_admitted(&IpAddr::V4(Ipv4Addr::LOCALHOST)));
     }
 
+    #[tokio::test]
+    async fn admit_via_secret_v3_stores_the_peer_cert_pin() {
+        // Unique loopback IP so the global pins/admissions registries don't
+        // collide with other tests that share 127.0.0.1.
+        let ip: IpAddr = "127.0.0.2".parse().unwrap();
+        let rpc_port: u16 = 41000 + (std::process::id() % 2000) as u16;
+        let auth_port = rpc_port.saturating_add(RPC_AUTH_PORT_OFFSET);
+        let listener = match TcpListener::bind(SocketAddr::new(ip, auth_port)).await {
+            Ok(l) => l,
+            Err(_) => return,
+        };
+        let cert_der = test_cert_der();
+        tokio::spawn(serve_rpc_auth_port(
+            listener,
+            "cluster-secret".to_string(),
+            cert_der.clone(),
+        ));
+
+        let ok = admit_via_secret(ip, rpc_port, "cluster-secret").await;
+        assert!(ok, "matching secret must succeed");
+        assert_eq!(
+            peer_pin(&ip),
+            Some(cert_der),
+            "v3 admission must pin the peer's TLS cert for the client proxy"
+        );
+    }
+
+    #[tokio::test]
+    async fn admit_via_secret_v3_wrong_secret_leaves_no_pin() {
+        let ip: IpAddr = "127.0.0.3".parse().unwrap();
+        let rpc_port: u16 = 42000 + (std::process::id() % 2000) as u16;
+        let auth_port = rpc_port.saturating_add(RPC_AUTH_PORT_OFFSET);
+        let listener = match TcpListener::bind(SocketAddr::new(ip, auth_port)).await {
+            Ok(l) => l,
+            Err(_) => return,
+        };
+        let cert_der = test_cert_der();
+        tokio::spawn(serve_rpc_auth_port(
+            listener,
+            "cluster-secret".to_string(),
+            cert_der,
+        ));
+
+        let ok = admit_via_secret(ip, rpc_port, "wrong-secret").await;
+        assert!(!ok, "wrong secret must be rejected");
+        assert_eq!(peer_pin(&ip), None, "no pin on rejection (fail closed)");
+    }
+
+    #[tokio::test]
+    async fn admit_via_secret_v3_fails_closed_without_cert() {
+        let ip: IpAddr = "127.0.0.4".parse().unwrap();
+        let rpc_port: u16 = 43000 + (std::process::id() % 2000) as u16;
+        let auth_port = rpc_port.saturating_add(RPC_AUTH_PORT_OFFSET);
+        let listener = match TcpListener::bind(SocketAddr::new(ip, auth_port)).await {
+            Ok(l) => l,
+            Err(_) => return,
+        };
+        // Empty cert (e.g. contributor has no TLS cert): the server must fail
+        // closed — no admission, no pin — rather than proceed insecurely.
+        tokio::spawn(serve_rpc_auth_port(
+            listener,
+            "cluster-secret".to_string(),
+            Vec::new(),
+        ));
+
+        let ok = admit_via_secret(ip, rpc_port, "cluster-secret").await;
+        assert!(!ok, "no cert must fail closed (no admission/pin)");
+        assert_eq!(peer_pin(&ip), None, "no pin when the peer has no cert");
+    }
     #[test]
     fn test_rpc_supervisor_state_tracking() {
         let mut sup = RpcSupervisor::default();
