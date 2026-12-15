@@ -2374,6 +2374,102 @@ mod tests {
         assert_eq!(plan[1].1, 50054);
     }
 
+    /// Issue #639 transition matrix (deterministic): a peer that is healthy
+    /// in one planning round and then starts failing its probe mid-session
+    /// (its terminator dies) must be excluded and the tensor split recomputed
+    /// without it — never a silent plaintext/unauthenticated fallback. Uses a
+    /// stateful probe across two rounds so there is no socket-teardown timing;
+    /// the separate E2E kill-and-reprobe was dropped as flaky on Windows.
+    #[tokio::test]
+    async fn healthy_peer_that_goes_bad_mid_session_is_excluded_and_replanned() {
+        let peers = vec![
+            RpcPeer {
+                node_id: "a".to_string(),
+                addr: loopback(51052),
+                vram_gb: 8.0,
+                system_memory_gb: 16.0,
+            },
+            RpcPeer {
+                node_id: "b".to_string(),
+                addr: loopback(51053),
+                vram_gb: 8.0,
+                system_memory_gb: 16.0,
+            },
+            RpcPeer {
+                node_id: "c".to_string(),
+                addr: loopback(51054),
+                vram_gb: 8.0,
+                system_memory_gb: 16.0,
+            },
+        ];
+        // Peer "b" is healthy initially, then fails its probe (goes bad).
+        let b_bad = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // Two fresh probe closures, each owning an Arc clone of the shared
+        // AtomicBool, so the flag flip is observed by both rounds
+        // deterministically. Each closure's future owns its clone (no borrows
+        // escaping the call), avoiding the factory/lifetime pitfalls.
+        let probe_round1 = {
+            let b_bad = b_bad.clone();
+            move |peer: &RpcPeer| {
+                let b_bad = b_bad.clone();
+                let is_b = peer.addr == loopback(51053);
+                let port = peer.addr.port();
+                async move {
+                    if is_b && b_bad.load(std::sync::atomic::Ordering::SeqCst) {
+                        Err(
+                            "client proxy: peer terminator stopped accepting connections"
+                                .to_string(),
+                        )
+                    } else {
+                        Ok(port)
+                    }
+                }
+            }
+        };
+        // Round 1: all three healthy -> all three planned.
+        let plan1 = plan_rpc_tls_peers(&peers, probe_round1).await.unwrap();
+        assert_eq!(plan1.len(), 3, "round 1: all peers healthy");
+        let addrs1: Vec<_> = plan1.iter().map(|(p, _)| p.addr).collect();
+        assert!(
+            addrs1.contains(&loopback(51053)),
+            "round 1: peer b included"
+        );
+
+        // Peer b goes bad mid-session (its terminator dies; probe starts failing).
+        b_bad.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        // Round 2: peer b excluded, split recomputed without it.
+        let probe_round2 = {
+            let b_bad = b_bad.clone();
+            move |peer: &RpcPeer| {
+                let b_bad = b_bad.clone();
+                let is_b = peer.addr == loopback(51053);
+                let port = peer.addr.port();
+                async move {
+                    if is_b && b_bad.load(std::sync::atomic::Ordering::SeqCst) {
+                        Err(
+                            "client proxy: peer terminator stopped accepting connections"
+                                .to_string(),
+                        )
+                    } else {
+                        Ok(port)
+                    }
+                }
+            }
+        };
+        let plan2 = plan_rpc_tls_peers(&peers, probe_round2).await.unwrap();
+        assert_eq!(plan2.len(), 2, "round 2: failing peer must be excluded");
+        let addrs2: Vec<_> = plan2.iter().map(|(p, _)| p.addr).collect();
+        assert!(
+            !addrs2.contains(&loopback(51053)),
+            "round 2: peer b must be excluded"
+        );
+        assert!(
+            addrs2.contains(&loopback(51052)) && addrs2.contains(&loopback(51054)),
+            "round 2: healthy peers retained"
+        );
+    }
+
     #[tokio::test]
     async fn plan_rpc_tls_peers_errors_when_every_proxy_fails() {
         let peers = vec![
@@ -3068,6 +3164,99 @@ mod tests {
                 secret.len()
             );
         }
+    }
+
+    /// Issue #639 startup matrix: remove or corrupt one piece at a time from
+    /// an otherwise valid non-loopback `enable_rpc_tls` config and assert the
+    /// node refuses to contribute — `Err` from the planning decision means
+    /// `ensure_contributing` binds no public port, starts no terminator, and
+    /// advertises nothing. Assertions stay on the planning contract (what
+    /// gets bound / refused) rather than internal state, and the error must
+    /// name the missing piece without echoing secret material.
+    #[test]
+    fn rpc_tls_startup_refusal_matrix() {
+        let peers = vec!["192.168.1.0/24".to_string()];
+        let secret = "matrix-secret-value";
+        // (peers, secret, expect_ok, piece the error must name)
+        let matrix: &[(&[String], &str, bool, &str)] = &[
+            // rpc_allowed_peers missing / present-but-empty (same encoding:
+            // an absent setting deserializes to an empty list)
+            (&[], secret, false, "rpc_allowed_peers"),
+            // rpc_shared_secret missing / present-but-empty / whitespace-only
+            (&peers, "", false, "rpc_shared_secret"),
+            (&peers, "   \t ", false, "rpc_shared_secret"),
+            // each pair missing together, and all pieces missing
+            (&[], "", false, "rpc_shared_secret"),
+            (&[], "   ", false, "rpc_shared_secret"),
+            // fully valid control
+            (&peers, secret, true, ""),
+        ];
+        for (peer_list, sec, expect_ok, named) in matrix {
+            let res = plan_rpc_frontend("192.168.1.10", 50052, peer_list, sec, true);
+            match (expect_ok, res) {
+                (true, Ok((frontend, spawn_host, spawn_port, internal))) => {
+                    // Control: TLS terminator owns the public port; ggml-rpc
+                    // is loopback-only on the internal port — never a public
+                    // plaintext bind.
+                    assert_eq!(frontend, RpcFrontend::TlsTerminator);
+                    assert_eq!(spawn_host, "127.0.0.1");
+                    assert_eq!(spawn_port, internal);
+                }
+                (false, Err(err)) => {
+                    assert!(
+                        err.contains(named),
+                        "error must name the missing piece ({named}): {err}"
+                    );
+                    assert!(
+                        !err.contains(secret),
+                        "error must not echo secret material: {err}"
+                    );
+                }
+                (true, Err(err)) => panic!("valid config was refused: {err}"),
+                (false, Ok(plan)) => {
+                    panic!("incomplete config must fail closed, got {plan:?}")
+                }
+            }
+        }
+
+        // A bind host that cannot be proven loopback is treated as exposed
+        // and refuses an incomplete policy the same way.
+        assert!(plan_rpc_frontend("contributor.local", 50052, &peers, "", true).is_err());
+        assert!(plan_rpc_frontend("contributor.local", 50052, &[], secret, true).is_err());
+    }
+
+    /// Issue #639 transition matrix (admission side): a peer that lost its
+    /// admission (TTL expiry models a previously healthy peer going bad) does
+    /// not rejoin without re-authenticating — `connection_allowed` requires a
+    /// *live* admission when a secret is configured, and `admit_peer` (which
+    /// only runs after a successful HMAC handshake) is the sole way back in.
+    #[test]
+    fn expired_admission_does_not_rejoin_without_new_handshake() {
+        let ip: IpAddr = "198.51.100.123".parse().unwrap(); // dedicated doc IP, no other test admits it
+        let now = Instant::now();
+
+        // Fresh admission (post-handshake state): allowed.
+        admit_peer(ip);
+        assert!(
+            connection_allowed(true, true, is_admitted(&ip)),
+            "a freshly admitted, allowlisted peer must be allowed"
+        );
+
+        // Same peer after its admission expired mid-session: the pure expiry
+        // check and the gating decision must both refuse it until a new
+        // handshake calls admit_peer again.
+        let expired = now - Duration::from_secs(1);
+        assert!(
+            !admission_is_valid(expired, now),
+            "an expired admission must not validate"
+        );
+        assert!(
+            !connection_allowed(true, true, false),
+            "an allowlisted peer whose admission expired must be refused until re-authentication"
+        );
+        // And the wrong-secret handshake path admits nobody (ack=0, no
+        // admit_peer call) — covered end-to-end by
+        // auth_handshake_admits_correct_secret_and_rejects_wrong_secret.
     }
 
     #[test]
