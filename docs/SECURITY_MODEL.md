@@ -88,7 +88,12 @@ This document summarizes current security assumptions for Ghost-Link runtime and
   additionally encrypted by the TLS terminator, which enforces the same
   allowlist/admission policy. Without TLS, the stream remains plaintext (see
   Known Limitations). The handshake is admission control, not transport
-  encryption by itself.
+  encryption by itself. On non-loopback binds a *partial* trust policy —
+  only one of `rpc_allowed_peers` / `rpc_shared_secret` set — is refused at
+  startup (fail closed, issue #646): the node does not bind a public RPC
+  port and does not advertise, rather than coming up silently unreachable.
+  The same applies to a hostname `rpc_bind_host` the allowlist proxy could
+  never bind; use an IP literal.
 - **Authenticated mDNS and replay-hardened UDP discovery** (2026-12-10):
   when a shared discovery token is configured, mDNS advertisements carry
   `_gl_addrs` (signed address list) and `_gl_auth` (HMAC over the domain,

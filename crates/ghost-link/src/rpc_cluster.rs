@@ -904,6 +904,35 @@ pub fn validate_rpc_tls_policy(
     Ok(())
 }
 
+/// Validates a *partial* RPC trust policy on the plaintext (non-TLS) proxy
+/// path: reached only when at least one of `rpc_allowed_peers` /
+/// `rpc_shared_secret` is set, so it rejects exactly the "only one of the
+/// two" configurations. Mirrors `validate_rpc_tls_policy`'s stance — any
+/// bind host that isn't provably loopback is treated as exposed (the caller
+/// gates on `is_loopback_host`), and `Err` means the caller must not bind
+/// the public port, must not start the proxy, and must not advertise, so
+/// the node contributes nothing rather than coming up silently unreachable
+/// (issue #646 finding 3). Error messages name the missing config keys and
+/// never include secret material.
+fn validate_partial_rpc_policy(
+    bind_host: &str,
+    port: u16,
+    allowed_peers: &[String],
+    shared_secret: &str,
+) -> Result<(), String> {
+    if shared_secret.trim().is_empty() {
+        return Err(format!(
+            "Non-loopback RPC bind {bind_host}:{port} configures rpc_allowed_peers without              rpc_shared_secret; a partial trust policy is refused (fail closed). Set both,              or neither to keep the legacy plaintext direct-bind behavior."
+        ));
+    }
+    if allowed_peers.is_empty() {
+        return Err(format!(
+            "Non-loopback RPC bind {bind_host}:{port} configures rpc_shared_secret without              rpc_allowed_peers; a partial trust policy is refused (fail closed). Set both,              or neither to keep the legacy plaintext direct-bind behavior."
+        ));
+    }
+    Ok(())
+}
+
 /// How this node fronts its public `rpc_port`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RpcFrontend {
@@ -924,7 +953,10 @@ enum RpcFrontend {
 /// bind without both a non-empty allowlist and a non-whitespace secret — in
 /// that case `Err` means the caller must not bind the public port, start a TLS
 /// terminator, or advertise, so the node contributes nothing rather than
-/// expose an unauthenticated RPC surface.
+/// expose an unauthenticated RPC surface. Since issue #646 (finding 3) the
+/// plaintext proxy path fails closed the same way on a *partial* policy
+/// (only one of the two set) or an unbindable hostname bind, instead of
+/// planning a proxy that would silently never start.
 fn plan_rpc_frontend(
     bind_host: &str,
     port: u16,
@@ -951,6 +983,32 @@ fn plan_rpc_frontend(
 
     let use_proxy = !allowed_peers.is_empty() || !shared_secret.trim().is_empty();
     if use_proxy {
+        // Issue #646 finding 3: a *partial* trust policy on a non-loopback
+        // plaintext bind (only one of rpc_allowed_peers / rpc_shared_secret
+        // set) used to plan AllowlistProxy here and then silently never
+        // start: `maybe_start_allowlist_proxy` re-validates with
+        // `validate_non_loopback_rpc_security`, logs one warning, and
+        // returns — while ggml-rpc-server binds loopback-only on the
+        // internal port. The node ends up unreachable from the network
+        // with no hard error from `ensure_contributing` and // no advertisement
+        // explaining why. Fail closed at planning time instead, so the
+        // caller blocks contribution and the error names the missing piece
+        // (config key names only — never secret material).
+        if !is_loopback_host(bind_host) {
+            validate_partial_rpc_policy(bind_host, port, allowed_peers, shared_secret)?;
+            // The proxy binds `{bind_host}:{port}` parsed as a SocketAddr, so
+            // a hostname bind can never start it (`maybe_start_allowlist_proxy`
+            // warns and returns) — the same silently-unreachable failure class.
+            // Refuse it at planning time with an actionable error instead.
+            if bind_host.parse::<IpAddr>().is_err() {
+                return Err(format!(
+                    "RPC bind host '{bind_host}' is a hostname; the rpc_allowed_peers/\
+                     rpc_shared_secret proxy binds a socket address and cannot resolve \
+                     hostnames, so the node would come up silently unreachable (fail \
+                     closed). Use an IP literal for rpc_bind_host."
+                ));
+            }
+        }
         Ok((
             RpcFrontend::AllowlistProxy,
             "127.0.0.1".to_string(),
@@ -3031,6 +3089,60 @@ mod tests {
         assert_eq!(frontend, RpcFrontend::AllowlistProxy);
         assert_eq!(spawn_host, "127.0.0.1");
         assert_eq!(spawn_port, internal);
+    }
+
+    #[test]
+    fn plan_rpc_frontend_non_tls_non_loopback_allowlist_without_secret_fails_closed() {
+        // Issue #646 finding 3: partial policy on a non-loopback plaintext
+        // bind must be refused at planning time (no silent unreachable
+        // contributor), and the error must name the missing piece.
+        let allowlist = vec!["10.0.0.0/24".to_string()];
+        let err = plan_rpc_frontend("192.168.1.10", 50052, &allowlist, "", false).unwrap_err();
+        assert!(err.contains("rpc_shared_secret"), "error: {err}");
+        assert!(err.contains("192.168.1.10:50052"), "error: {err}");
+    }
+
+    #[test]
+    fn plan_rpc_frontend_non_tls_non_loopback_secret_without_allowlist_fails_closed() {
+        let secret = "correct-horse-battery-staple";
+        let err = plan_rpc_frontend("192.168.1.10", 50052, &[], secret, false).unwrap_err();
+        assert!(err.contains("rpc_allowed_peers"), "error: {err}");
+        assert!(
+            !err.contains(secret) && !err.contains("correct-horse"),
+            "error must name the missing config key without echoing secret material: {err}"
+        );
+    }
+
+    #[test]
+    fn plan_rpc_frontend_non_tls_non_loopback_whitespace_secret_fails_closed() {
+        // A whitespace-only secret trims to unset, so peers + "   " is the
+        // same partial policy as peers + missing secret.
+        let allowlist = vec!["10.0.0.0/24".to_string()];
+        let err = plan_rpc_frontend("192.168.1.10", 50052, &allowlist, "   ", false).unwrap_err();
+        assert!(err.contains("rpc_shared_secret"), "error: {err}");
+    }
+
+    #[test]
+    fn plan_rpc_frontend_non_tls_loopback_partial_policy_still_proxies() {
+        // Loopback binds are unreachable from the network, so partial policy
+        // keeps the existing lenient behavior (local dev unchanged).
+        let allowlist = vec!["10.0.0.0/24".to_string()];
+        let (frontend, ..) = plan_rpc_frontend("127.0.0.1", 50052, &allowlist, "", false).unwrap();
+        assert_eq!(frontend, RpcFrontend::AllowlistProxy);
+        let (frontend2, ..) = plan_rpc_frontend("127.0.0.1", 50052, &[], "secret", false).unwrap();
+        assert_eq!(frontend2, RpcFrontend::AllowlistProxy);
+    }
+
+    #[test]
+    fn plan_rpc_frontend_non_tls_hostname_bind_with_policy_fails_closed() {
+        // The allowlist proxy binds a SocketAddr; a hostname bind could never
+        // start it, leaving the node silently unreachable. Planning must
+        // refuse it with an actionable error.
+        let allowlist = vec!["10.0.0.0/24".to_string()];
+        let err =
+            plan_rpc_frontend("contributor.local", 50052, &allowlist, "secret", false).unwrap_err();
+        assert!(err.contains("hostname"), "error: {err}");
+        assert!(err.contains("contributor.local"), "error: {err}");
     }
 
     #[test]
