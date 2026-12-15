@@ -47,6 +47,29 @@ pub fn should_use_tls_proxy(enable_tls: bool, bind_host: &str) -> bool {
     !crate::rpc_cluster::is_loopback_host(bind_host)
 }
 
+/// Writes a private key PEM file with owner-only (`0600`) permissions on Unix.
+fn write_private_key(key_path: &Path, pem: &str) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(key_path)?;
+        file.write_all(pem.as_bytes())?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(key_path, pem)
+    }
+}
+
 /// Generates a self-signed cert+key pair if they don't already exist.
 /// Idempotent — an existing pair is reused across restarts.
 pub fn generate_self_signed_cert(
@@ -63,7 +86,8 @@ pub fn generate_self_signed_cert(
 
     std::fs::write(cert_path, certified_key.cert.pem())
         .map_err(|e| format!("failed to write TLS cert to {}: {e}", cert_path.display()))?;
-    std::fs::write(key_path, certified_key.signing_key.serialize_pem())
+    let key_pem = certified_key.signing_key.serialize_pem();
+    write_private_key(key_path, &key_pem)
         .map_err(|e| format!("failed to write TLS key to {}: {e}", key_path.display()))?;
 
     Ok(())
@@ -445,6 +469,31 @@ mod tests {
         assert!(result2.is_ok());
         let cert_bytes_after = std::fs::read(&cert_path).expect("read cert again");
         assert_eq!(cert_bytes_before, cert_bytes_after);
+
+        let _ = std::fs::remove_file(&cert_path);
+        let _ = std::fs::remove_file(&key_path);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tls_proxy_private_key_has_owner_only_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("rpc-tls-perms-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let cert_path = dir.join("cert.pem");
+        let key_path = dir.join("key.pem");
+
+        generate_self_signed_cert(&cert_path, &key_path, vec!["localhost".to_string()])
+            .expect("cert generation should succeed");
+
+        let metadata = std::fs::metadata(&key_path).expect("read key metadata");
+        let mode = metadata.permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "private TLS key must be owner-only (0600), got {mode:o}"
+        );
 
         let _ = std::fs::remove_file(&cert_path);
         let _ = std::fs::remove_file(&key_path);
