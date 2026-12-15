@@ -7,6 +7,10 @@ All notable changes to Ghostlink Studio are documented here.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Partial RPC trust policy on non-loopback plaintext binds now fails closed** (`crates/ghost-link/src/rpc_cluster.rs`): configuring only one of `rpc_allowed_peers` / `rpc_shared_secret` (non-loopback, `enable_rpc_tls = false`) used to plan the allowlist proxy and then silently never start it — `maybe_start_allowlist_proxy` re-validated, logged one warning, and returned while `ggml-rpc-server` bound loopback-only, leaving the node unreachable from the network with no hard error and no advertisement (issue #646 finding 3). `plan_rpc_frontend` now refuses the partial policy (and a hostname bind the proxy could never bind) at planning time with an error naming the missing config key — no secret material echoed — so `ensure_contributing` blocks contribution and nothing is advertised. Loopback binds and the legacy no-policy direct-bind path are unchanged.
+
 ### Security
 
 - **RPC admission handshake v2: endpoint-bound MAC, constant-time verification** (`crates/ghost-link/src/rpc_cluster.rs`): the `rpc_shared_secret` auth-port handshake MAC is now domain-separated (`ghostlink-rpc-admission-v2`) and bound to a role tag and the dialed auth-port endpoint (`ip:port`), and the server verifies it with `Hmac::verify_slice` (constant time) instead of a short-circuiting `==`. This closes the challenge-relay attack from issue #646: an attacker on an allowlisted subnet can no longer relay a victim contributor's nonce to a coordinator dialing the attacker and replay the coordinator's MAC back to gain a 300s admission, because a MAC bound to the attacker's endpoint never verifies at the victim's. Wire-format change: mixed-version handshakes fail closed (rejected and excluded), no v1 downgrade.
