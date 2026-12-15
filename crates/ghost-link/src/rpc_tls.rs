@@ -943,6 +943,7 @@ mod tests {
         let backend_addr = spawn_echo_backend().await;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy_addr = listener.local_addr().unwrap();
+        let probe_cert = cert_path.clone();
         let terminator = tokio::spawn(async move {
             run_tls_proxy(
                 listener,
@@ -961,12 +962,47 @@ mod tests {
             .expect("healthy terminator should pass the verified probe");
         assert!(port > 0);
 
-        // Goes bad mid-session: the terminator dies.
+        // Goes bad mid-session: the terminator dies. Listener teardown /
+        // port-release latency varies by OS (notably Windows), so the raw
+        // probe can briefly succeed against a not-yet-released socket.
+        // First confirm — with a bounded, leak-free retry using a direct TLS
+        // connect — that the terminator has stopped accepting connections,
+        // THEN assert the coordinator's verified probe fails closed. That
+        // keeps the assertion deterministic (no teardown race) while still
+        // exercising the real coordinator path.
         terminator.abort();
         let _ = terminator.await;
 
-        // The next verified probe must fail closed so the coordinator
-        // excludes the peer instead of routing a model load through it.
+        let mut down = false;
+        for _ in 0..100 {
+            let alive = {
+                let config = build_tls_client_config(&probe_cert);
+                match TcpStream::connect(proxy_addr).await {
+                    Ok(tcp) => {
+                        let connector = TlsConnector::from(Arc::new(config));
+                        let domain = rustls::pki_types::ServerName::try_from("localhost")
+                            .expect("server name");
+                        tokio::time::timeout(Duration::from_secs(2), connector.connect(domain, tcp))
+                            .await
+                            .is_ok()
+                    }
+                    Err(_) => false,
+                }
+            };
+            if !alive {
+                down = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            down,
+            "aborted terminator must stop accepting TLS connections within the retry window"
+        );
+
+        // Confirmed down: the next verified probe must fail closed so the
+        // coordinator excludes the peer instead of routing a model load
+        // through it (and never falls back to plaintext).
         let result = spawn_client_proxy(proxy_addr).await;
         assert!(
             result.is_err(),
