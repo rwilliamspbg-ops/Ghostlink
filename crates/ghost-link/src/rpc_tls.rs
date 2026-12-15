@@ -265,56 +265,37 @@ pub async fn run_tls_proxy(
 /// band, so we rely on the HMAC admission handshake (rpc_shared_secret) for
 /// authentication and use TLS only for confidentiality against passive
 /// eavesdroppers. Matches the existing trust-the-LAN posture.
-#[derive(Debug)]
-struct InsecureVerifier;
+/// Reads a PEM certificate file and returns its DER encoding.
+pub(crate) fn read_cert_der(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    let pem = std::fs::read(path).map_err(|e| format!("read cert {}: {e}", path.display()))?;
+    pem_to_der(&pem)
+}
 
-impl rustls::client::danger::ServerCertVerifier for InsecureVerifier {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &rustls::pki_types::CertificateDer<'_>,
-        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
-        _server_name: &rustls::pki_types::ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: rustls::pki_types::UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        _message: &[u8],
-        _cert: &rustls::pki_types::CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        _message: &[u8],
-        _cert: &rustls::pki_types::CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
+/// Builds a rustls client config that trusts ONLY `pinned_der` — the TLS
+/// certificate captured during the v3 mutual admission handshake (#649). The
+/// default webpki verifier chains the server's leaf to this single root, so
+/// any other certificate is rejected. This replaces the old `InsecureVerifier`
+/// that accepted ANY certificate (issue #649 / #646 finding 1). Pinning is
+/// fail-closed: no pin means the peer is not proxied at all.
+pub fn pinned_client_config(pinned_der: Vec<u8>) -> rustls::ClientConfig {
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(rustls::pki_types::CertificateDer::from(pinned_der))
+        .expect("pinned cert is a valid DER certificate");
+    rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth()
 }
 
 /// Runs a client-side TLS proxy: accepts plaintext connections on
 /// `listener` (from the local `llama-server`'s `--rpc`), wraps each in TLS,
 /// and forwards to `contributor_addr` (the contributor's TLS proxy). Returns
 /// only on a bind/accept failure.
-pub async fn run_client_proxy(listener: TcpListener, contributor_addr: SocketAddr) {
-    let config = rustls::ClientConfig::builder()
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(InsecureVerifier))
-        .with_no_client_auth();
-
+async fn run_client_proxy_with_config(
+    listener: TcpListener,
+    contributor_addr: SocketAddr,
+    config: rustls::ClientConfig,
+) {
     let connector = TlsConnector::from(Arc::new(config));
 
     loop {
@@ -354,24 +335,31 @@ pub async fn run_client_proxy(listener: TcpListener, contributor_addr: SocketAdd
     }
 }
 
-/// Binds a local plaintext listener on 127.0.0.1:0 and spawns a client proxy
-/// to `contributor_addr`, returning the assigned local port. The caller passes
-/// that port to `llama-server --rpc`.
+/// Binds a local plaintext listener on 127.0.0.1:0 and spawns a PINNED client
+/// proxy to `contributor_addr`, trusting only `pinned_der` — the TLS certificate
+/// captured during the v3 mutual admission handshake (#649). Returns the
+/// assigned local port (passed to `llama-server --rpc`), or `Err` if the pinned
+/// proxy can't be brought up or the pinned probe fails.
 ///
 /// The proxy is verified with one plaintext connection through it before
-/// returning: the local client proxy terminates TLS upstream, so a contributor
-/// that isn't serving TLS, or whose allowlist/admission policy rejects this
-/// coordinator, is returned as `Err` (the connection closes immediately) so
-/// the coordinator can exclude that peer and re-plan instead of routing a
-/// model load through a proxy that would fail at load time (or, worse,
-/// silently fall back to plaintext). On verification failure the proxy task
-/// is aborted and its listener closed, so a failed peer doesn't leak a
-/// listener.
+/// returning: the local client proxy terminates TLS upstream with the pinned
+/// certificate, so a contributor that isn't serving TLS, presents a
+/// different certificate than the pin, or whose allowlist/admission policy
+/// rejects this coordinator is returned as `Err` (the connection closes
+/// immediately) so the coordinator can exclude that peer and re-plan instead
+/// of routing a model load through a proxy that would fail at load time (or,
+/// worse, silently fall back to plaintext or accept an unpinned cert). On
+/// verification failure the proxy task is aborted and its listener closed, so
+/// a failed peer doesn't leak a listener.
 ///
 /// Verification treats an immediate close as a policy rejection (the
 /// terminator closes rejected connections there) and silence as an accepted,
 /// idle backend connection — see `TLS_PROBE_ACCEPT_TIMEOUT`.
-pub async fn spawn_client_proxy(contributor_addr: SocketAddr) -> Result<u16, String> {
+pub async fn spawn_client_proxy_pinned(
+    contributor_addr: SocketAddr,
+    pinned_der: Vec<u8>,
+) -> Result<u16, String> {
+    let config = pinned_client_config(pinned_der);
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|e| format!("bind client proxy: {e}"))?;
@@ -379,7 +367,9 @@ pub async fn spawn_client_proxy(contributor_addr: SocketAddr) -> Result<u16, Str
         .local_addr()
         .map_err(|e| format!("local addr: {e}"))?
         .port();
-    let proxy = tokio::spawn(async move { run_client_proxy(listener, contributor_addr).await });
+    let proxy = tokio::spawn(async move {
+        run_client_proxy_with_config(listener, contributor_addr, config).await
+    });
 
     match probe_client_proxy(port, contributor_addr).await {
         Ok(()) => Ok(port),
@@ -785,13 +775,21 @@ mod tests {
         );
     }
 
+    /// The fixture's own self-signed cert, DER-encoded — what a coordinator
+    /// would have captured in the v3 handshake and pinned.
+    fn pinned_cert(fixture: &TlsFixture) -> Vec<u8> {
+        read_cert_der(&fixture.cert_path).expect("read fixture cert for pinning")
+    }
+
     #[tokio::test]
     async fn spawn_client_proxy_rejects_unauthorized_contributor() {
         let fixture = spawn_tls_fixture(vec!["10.0.0.1".to_string()], false).await;
-        let result = spawn_client_proxy(fixture.proxy_addr).await;
+        // Pin the fixture's real cert, but the peer is outside the allowlist,
+        // so the pinned proxy must still be rejected (by policy, not by pin).
+        let result = spawn_client_proxy_pinned(fixture.proxy_addr, pinned_cert(&fixture)).await;
         assert!(
             result.is_err(),
-            "unauthorized contributor must fail the verified client-proxy probe, got {result:?}"
+            "unauthorized contributor must fail the pinned client-proxy probe, got {result:?}"
         );
         fixture.cleanup().await;
     }
@@ -799,9 +797,11 @@ mod tests {
     #[tokio::test]
     async fn spawn_client_proxy_succeeds_for_authorized_contributor() {
         let fixture = spawn_tls_fixture(vec!["127.0.0.1".to_string()], false).await;
-        let port = spawn_client_proxy(fixture.proxy_addr)
+        // Pin the exact cert the contributor presents; the pinned proxy must
+        // accept it and forward.
+        let port = spawn_client_proxy_pinned(fixture.proxy_addr, pinned_cert(&fixture))
             .await
-            .expect("authorized contributor should verify");
+            .expect("authorized contributor with matching pin should verify");
 
         // Prove the local client proxy actually forwards through to the
         // contributor's backend, not just that the probe connected.
@@ -816,10 +816,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn spawn_client_proxy_pinned_rejects_wrong_cert() {
+        // Cert-bound negative: the contributor presents cert A, but the
+        // coordinator pins cert B. The pinned proxy must reject it — a
+        // different cert must never be accepted, even though a TLS handshake
+        // could complete with some other key (issue #649 pinning).
+        let fixture = spawn_tls_fixture(vec!["127.0.0.1".to_string()], false).await;
+        let wrong_dir =
+            std::env::temp_dir().join(format!("rpc-tls-wrongcert-{}", std::process::id()));
+        std::fs::create_dir_all(&wrong_dir).ok();
+        let wrong_cert = wrong_dir.join("cert.pem");
+        let wrong_key = wrong_dir.join("key.pem");
+        generate_self_signed_cert(&wrong_cert, &wrong_key, vec!["localhost".to_string()])
+            .expect("wrong cert generation");
+        let wrong_der = read_cert_der(&wrong_cert).expect("read wrong cert");
+
+        let result = spawn_client_proxy_pinned(fixture.proxy_addr, wrong_der).await;
+        assert!(
+            result.is_err(),
+            "pinned proxy must reject a contributor presenting a non-pinned cert, got {result:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&wrong_dir);
+        fixture.cleanup().await;
+    }
+
+    #[tokio::test]
     async fn spawn_client_proxy_rejects_plaintext_contributor() {
         // A contributor that only speaks raw TCP must not be proxied as if it
-        // were TLS: the probe's handshake must fail and the caller must get
-        // Err (so the coordinator excludes the peer instead of downgrading).
+        // were TLS: the pinned probe's handshake must fail and the caller must
+        // get Err (so the coordinator excludes the peer instead of downgrading).
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -835,11 +861,21 @@ mod tests {
             }
         });
 
-        let result = spawn_client_proxy(addr).await;
+        // Any pin is fine here — the plaintext peer can't complete TLS at all.
+        let dir = std::env::temp_dir().join(format!("rpc-tls-pt-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).ok();
+        let cert_path = dir.join("cert.pem");
+        let key_path = dir.join("key.pem");
+        generate_self_signed_cert(&cert_path, &key_path, vec!["localhost".to_string()])
+            .expect("plaintext-test cert");
+        let der = read_cert_der(&cert_path).expect("read pt cert");
+
+        let result = spawn_client_proxy_pinned(addr, der).await;
         assert!(
             result.is_err(),
-            "plaintext contributor must not be accepted by the TLS client proxy, got {result:?}"
+            "plaintext contributor must not be accepted by the pinned TLS client proxy, got {result:?}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Issue #639 startup matrix, TLS-material rows: cert/key paths present

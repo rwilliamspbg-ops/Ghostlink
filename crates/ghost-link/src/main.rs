@@ -7623,7 +7623,26 @@ fn start_openai_api_server(port: u16, host: &str) -> Result<()> {
                 // raw `rpc_flag_value`.
                 let (peers, rpc_servers_str, buffer_endpoint, rpc_tls_plan_error) = if use_rpc_tls {
                     match rpc_cluster::plan_rpc_tls_peers(&peers, |peer| {
-                        rpc_tls::spawn_client_proxy(peer.addr)
+                        let addr = peer.addr; // own it before the async block (lifetime)
+                        async move {
+                            // #649: proxy only to peers whose TLS cert we pinned
+                            // during a successful v3 mutual admission (requires
+                            // rpc_shared_secret). No pin -> exclude the peer
+                            // (fail closed); never fall back to an unpinned cert.
+                            match rpc_cluster::peer_pin(&addr.ip()) {
+                                Some(pin) => rpc_tls::spawn_client_proxy_pinned(addr, pin).await,
+                                None => {
+                                    tracing::warn!(
+                                        "rpc_cluster: peer {} has no pinned TLS cert (not v3-admitted with rpc_shared_secret); excluding it from TLS proxying (fail closed)",
+                                        addr.ip()
+                                    );
+                                    Err(
+                                        "no pinned TLS cert for peer (not v3-admitted with rpc_shared_secret); refusing to proxy (fail closed)"
+                                            .to_string(),
+                                    )
+                                }
+                            }
+                        }
                     })
                     .await
                     {
