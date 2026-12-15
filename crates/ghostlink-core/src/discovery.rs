@@ -212,11 +212,12 @@ fn validate_receive_config(config: &UdpDiscoveryConfig) -> Result<(), String> {
 /// datagram", not a fatal socket error. On Unix the read simply returns the
 /// buffer length, which the caller checks separately.
 fn is_datagram_too_large_error(err: &io::Error) -> bool {
-    // WSAEMSGSIZE (Windows) / EMSGSIZE (Linux). On Windows this is returned
-    // as an error rather than a truncated length, so callers must treat it
-    // as "drop this datagram", not a fatal socket error. On Unix the read
-    // simply returns the buffer length, which the caller checks separately.
-    matches!(err.raw_os_error(), Some(10040) | Some(9069))
+    // WSAEMSGSIZE (Windows: 10040) / EMSGSIZE (Linux: 90, macOS/BSD: 40).
+    // On Windows this is returned as an error rather than a truncated length,
+    // so callers must treat it as "drop this datagram", not a fatal socket
+    // error. On Unix the read simply returns the buffer length, which the
+    // caller checks separately.
+    matches!(err.raw_os_error(), Some(10040) | Some(90) | Some(40))
 }
 
 /// Broadcast a discovery frame over UDP and collect any valid replies with their source addresses.
@@ -442,7 +443,6 @@ pub fn serve_discovery_with_stats(
         kind: FrameKind::Discovery,
         node: local_node.clone(),
     };
-    let reply_bytes = encode_datagram(&reply, config.auth_token.as_deref());
 
     let mut stats = DiscoveryServeStats::default();
     // +1 so an oversized datagram is read to its (capped) full length and
@@ -474,6 +474,8 @@ pub fn serve_discovery_with_stats(
                     Ok(incoming)
                         if matches!(incoming.kind, FrameKind::Join | FrameKind::Discovery) =>
                     {
+                        // Encode per reply so v2 auth gets a fresh timestamp and nonce.
+                        let reply_bytes = encode_datagram(&reply, config.auth_token.as_deref());
                         if socket.send_to(&reply_bytes, peer_addr).is_ok() {
                             stats.replies_sent += 1;
                         }
@@ -1375,5 +1377,71 @@ mod auth_hardening_tests {
             responded.is_none(),
             "a datagram larger than max_datagram_size must not be answered"
         );
+    }
+
+    #[test]
+    fn serve_discovery_emits_fresh_auth_per_reply() {
+        let listener = UdpSocket::bind("127.0.0.1:0").expect("bind temp listener");
+        let port = listener.local_addr().expect("local addr").port();
+        drop(listener);
+
+        let responder_config = UdpDiscoveryConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], port)),
+            response_timeout: Duration::from_millis(1500),
+            auth_token: Some("secret".to_string()),
+            ..UdpDiscoveryConfig::default()
+        };
+
+        let handle = thread::spawn(move || {
+            let node = NodeResources::new("node-listener", 16.0, 32.0, "8.6", None);
+            serve_discovery_with_stats(&node, &responder_config, Some(2))
+        });
+
+        thread::sleep(Duration::from_millis(200));
+
+        let client = UdpSocket::bind("127.0.0.1:0").expect("bind client");
+        client
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .expect("set read timeout");
+        let target = SocketAddr::from(([127, 0, 0, 1], port));
+
+        let mut recv_buf = vec![0_u8; 2048];
+        let mut reply_cache = ReplayCache::default();
+        let mut replies = Vec::new();
+
+        for idx in 0..2 {
+            let req = encode_datagram(&frame(&format!("node-req-{idx}")), Some("secret"));
+            client.send_to(&req, target).expect("send join");
+            let (read, _) = client.recv_from(&mut recv_buf).expect("recv reply");
+            let raw = recv_buf[..read].to_vec();
+            let decoded = decode_datagram_with_options(
+                &raw,
+                Some("secret"),
+                false,
+                Some(&mut reply_cache),
+                2048,
+            );
+            let decoded = decoded.expect("each reply must carry a fresh nonce");
+            assert_eq!(decoded.node.id, "node-listener");
+            replies.push(raw);
+        }
+
+        assert_ne!(replies[0], replies[1]);
+
+        let stats = handle
+            .join()
+            .expect("responder thread join")
+            .expect("responder should return result");
+        assert_eq!(stats.replies_sent, 2);
+    }
+
+    #[test]
+    fn is_datagram_too_large_error_matches_platform_codes() {
+        for code in [10040, 90, 40] {
+            let err = io::Error::from_raw_os_error(code);
+            assert!(is_datagram_too_large_error(&err));
+        }
+        let unrelated = io::Error::from_raw_os_error(9069);
+        assert!(!is_datagram_too_large_error(&unrelated));
     }
 }
