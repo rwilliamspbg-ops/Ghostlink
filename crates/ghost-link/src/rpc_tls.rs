@@ -841,4 +841,138 @@ mod tests {
             "plaintext contributor must not be accepted by the TLS client proxy, got {result:?}"
         );
     }
+
+    /// Issue #639 startup matrix, TLS-material rows: cert/key paths present
+    /// in config but files missing or corrupt must be refused when building
+    /// the terminator's server config — the proxy never starts serving.
+    #[test]
+    fn tls_server_config_rejects_missing_or_corrupt_key_material() {
+        crate::tls::ensure_crypto_provider_installed();
+        let dir = std::env::temp_dir().join(format!("rpc-tls-material-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let cert_path = dir.join("cert.pem");
+        let key_path = dir.join("key.pem");
+
+        // Both files missing.
+        let _ = std::fs::remove_file(&cert_path);
+        let _ = std::fs::remove_file(&key_path);
+        assert!(
+            build_tls_server_config(&cert_path, &key_path).is_err(),
+            "missing cert/key files must be refused"
+        );
+
+        // Valid pair (control).
+        generate_self_signed_cert(&cert_path, &key_path, vec!["localhost".to_string()])
+            .expect("cert generation should succeed");
+        assert!(
+            build_tls_server_config(&cert_path, &key_path).is_ok(),
+            "a freshly generated pair must build a server config"
+        );
+
+        // Corrupt cert, valid key.
+        std::fs::write(&cert_path, b"not a pem at all").unwrap();
+        assert!(
+            build_tls_server_config(&cert_path, &key_path).is_err(),
+            "a corrupt cert must be refused"
+        );
+
+        // Valid cert, corrupt key.
+        generate_self_signed_cert(&cert_path, &key_path, vec!["localhost".to_string()])
+            .expect("regenerate");
+        std::fs::write(
+            &key_path,
+            b"-----BEGIN PRIVATE KEY-----\nbm90IGEga2V5\n-----END PRIVATE KEY-----",
+        )
+        .unwrap();
+        assert!(
+            build_tls_server_config(&cert_path, &key_path).is_err(),
+            "a corrupt key must be refused"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #639 startup matrix, observable behavior: when the cert/key
+    /// material is unreadable, `run_tls_proxy` must return without serving —
+    /// the public port ends up closed (no plaintext fallback on it).
+    #[tokio::test]
+    async fn run_tls_proxy_with_bad_key_material_serves_nothing() {
+        crate::tls::ensure_crypto_provider_installed();
+        let backend_addr = spawn_echo_backend().await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let missing = PathBuf::from("/nonexistent/rpc-tls-cert.pem");
+
+        // Returns (does not hang) once the config build fails.
+        run_tls_proxy(
+            listener,
+            missing.clone(),
+            missing,
+            backend_addr,
+            vec!["127.0.0.1".to_string()],
+            false,
+        )
+        .await;
+
+        // The listener was dropped with the task: the public port is closed,
+        // not serving plaintext ggml-rpc as a fallback.
+        let probe = TcpStream::connect(proxy_addr).await;
+        assert!(
+            probe.is_err(),
+            "a terminator that failed to load key material must leave the public port closed, \
+             got an accepted connection"
+        );
+    }
+
+    /// Issue #639 transition matrix: a previously healthy peer whose
+    /// terminator stops serving mid-session must be excluded by the
+    /// coordinator's verified client proxy — the probe fails closed with
+    /// `Err` (peer excluded, tensor split recomputed without it by
+    /// `plan_rpc_tls_peers`; see its own exclusion/replan tests), never a
+    /// silent plaintext or unauthenticated fallback.
+    #[tokio::test]
+    async fn client_proxy_excludes_peer_whose_terminator_died_mid_session() {
+        crate::tls::ensure_crypto_provider_installed();
+        let dir = std::env::temp_dir().join(format!("rpc-tls-transition-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let cert_path = dir.join("cert.pem");
+        let key_path = dir.join("key.pem");
+        generate_self_signed_cert(&cert_path, &key_path, vec!["localhost".to_string()])
+            .expect("cert generation should succeed");
+
+        let backend_addr = spawn_echo_backend().await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let terminator = tokio::spawn(async move {
+            run_tls_proxy(
+                listener,
+                cert_path,
+                key_path,
+                backend_addr,
+                vec!["127.0.0.1".to_string()],
+                false,
+            )
+            .await
+        });
+
+        // Healthy: the verified probe accepts the contributor.
+        let port = spawn_client_proxy(proxy_addr)
+            .await
+            .expect("healthy terminator should pass the verified probe");
+        assert!(port > 0);
+
+        // Goes bad mid-session: the terminator dies.
+        terminator.abort();
+        let _ = terminator.await;
+
+        // The next verified probe must fail closed so the coordinator
+        // excludes the peer instead of routing a model load through it.
+        let result = spawn_client_proxy(proxy_addr).await;
+        assert!(
+            result.is_err(),
+            "a dead terminator must fail the verified probe, got {result:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

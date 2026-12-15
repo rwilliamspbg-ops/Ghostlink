@@ -3012,6 +3012,99 @@ mod tests {
         }
     }
 
+    /// Issue #639 startup matrix: remove or corrupt one piece at a time from
+    /// an otherwise valid non-loopback `enable_rpc_tls` config and assert the
+    /// node refuses to contribute — `Err` from the planning decision means
+    /// `ensure_contributing` binds no public port, starts no terminator, and
+    /// advertises nothing. Assertions stay on the planning contract (what
+    /// gets bound / refused) rather than internal state, and the error must
+    /// name the missing piece without echoing secret material.
+    #[test]
+    fn rpc_tls_startup_refusal_matrix() {
+        let peers = vec!["192.168.1.0/24".to_string()];
+        let secret = "matrix-secret-value";
+        // (peers, secret, expect_ok, piece the error must name)
+        let matrix: &[(&[String], &str, bool, &str)] = &[
+            // rpc_allowed_peers missing / present-but-empty (same encoding:
+            // an absent setting deserializes to an empty list)
+            (&[], secret, false, "rpc_allowed_peers"),
+            // rpc_shared_secret missing / present-but-empty / whitespace-only
+            (&peers, "", false, "rpc_shared_secret"),
+            (&peers, "   \t ", false, "rpc_shared_secret"),
+            // each pair missing together, and all pieces missing
+            (&[], "", false, "rpc_shared_secret"),
+            (&[], "   ", false, "rpc_shared_secret"),
+            // fully valid control
+            (&peers, secret, true, ""),
+        ];
+        for (peer_list, sec, expect_ok, named) in matrix {
+            let res = plan_rpc_frontend("192.168.1.10", 50052, peer_list, sec, true);
+            match (expect_ok, res) {
+                (true, Ok((frontend, spawn_host, spawn_port, internal))) => {
+                    // Control: TLS terminator owns the public port; ggml-rpc
+                    // is loopback-only on the internal port — never a public
+                    // plaintext bind.
+                    assert_eq!(frontend, RpcFrontend::TlsTerminator);
+                    assert_eq!(spawn_host, "127.0.0.1");
+                    assert_eq!(spawn_port, internal);
+                }
+                (false, Err(err)) => {
+                    assert!(
+                        err.contains(named),
+                        "error must name the missing piece ({named}): {err}"
+                    );
+                    assert!(
+                        !err.contains(secret),
+                        "error must not echo secret material: {err}"
+                    );
+                }
+                (true, Err(err)) => panic!("valid config was refused: {err}"),
+                (false, Ok(plan)) => {
+                    panic!("incomplete config must fail closed, got {plan:?}")
+                }
+            }
+        }
+
+        // A bind host that cannot be proven loopback is treated as exposed
+        // and refuses an incomplete policy the same way.
+        assert!(plan_rpc_frontend("contributor.local", 50052, &peers, "", true).is_err());
+        assert!(plan_rpc_frontend("contributor.local", 50052, &[], secret, true).is_err());
+    }
+
+    /// Issue #639 transition matrix (admission side): a peer that lost its
+    /// admission (TTL expiry models a previously healthy peer going bad) does
+    /// not rejoin without re-authenticating — `connection_allowed` requires a
+    /// *live* admission when a secret is configured, and `admit_peer` (which
+    /// only runs after a successful HMAC handshake) is the sole way back in.
+    #[test]
+    fn expired_admission_does_not_rejoin_without_new_handshake() {
+        let ip: IpAddr = "198.51.100.123".parse().unwrap(); // dedicated doc IP, no other test admits it
+        let now = Instant::now();
+
+        // Fresh admission (post-handshake state): allowed.
+        admit_peer(ip);
+        assert!(
+            connection_allowed(true, true, is_admitted(&ip)),
+            "a freshly admitted, allowlisted peer must be allowed"
+        );
+
+        // Same peer after its admission expired mid-session: the pure expiry
+        // check and the gating decision must both refuse it until a new
+        // handshake calls admit_peer again.
+        let expired = now - Duration::from_secs(1);
+        assert!(
+            !admission_is_valid(expired, now),
+            "an expired admission must not validate"
+        );
+        assert!(
+            !connection_allowed(true, true, false),
+            "an allowlisted peer whose admission expired must be refused until re-authentication"
+        );
+        // And the wrong-secret handshake path admits nobody (ack=0, no
+        // admit_peer call) — covered end-to-end by
+        // auth_handshake_admits_correct_secret_and_rejects_wrong_secret.
+    }
+
     #[test]
     fn plan_rpc_frontend_loopback_empty_policy_still_binds_public_loopback() {
         // Preserved loopback behavior: TLS is not terminated on loopback and
