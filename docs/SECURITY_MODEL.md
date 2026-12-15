@@ -72,10 +72,17 @@ This document summarizes current security assumptions for Ghost-Link runtime and
   allowlist (1.17.0) doesn't stop a device already inside the allowed range,
   or one able to spoof a source address. When `rpc_shared_secret` is set, a
   dedicated auth port challenges a connecting peer with a random nonce; the
-  peer must return `HMAC-SHA256(rpc_shared_secret, nonce)` to receive a
+  peer must return an HMAC-SHA256 admission MAC over the nonce to receive a
   time-limited admission for its source IP, which the allowlist proxy then
   requires in addition to plain IP membership. A fresh nonce per handshake
-  defeats replay. **Off by default** — distributing the secret across a
+  defeats replay. Since v2 (issue #646) the MAC is domain-separated and
+  bound to a role tag and the dialed auth-port endpoint (`ip:port`), and is
+  verified in constant time: a challenge relayed through an attacker's
+  endpoint (tricking a coordinator into computing a MAC for the attacker's
+  address and forwarding it to a victim contributor) no longer verifies, and
+  MAC comparison no longer leaks prefix agreement through timing. The v2
+  binding is a wire-format change: mixed-version clusters fail closed (the
+  handshake is rejected and the peer excluded), they do not downgrade to v1. **Off by default** — distributing the secret across a
   cluster's nodes is a manual, opt-in step. This handshake authorizes the
   source IP for a bounded window; with `enable_rpc_tls` the RPC byte stream is
   additionally encrypted by the TLS terminator, which enforces the same

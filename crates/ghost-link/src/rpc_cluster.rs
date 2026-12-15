@@ -43,9 +43,12 @@
 //! configured, a contributing node also listens on a small dedicated **auth
 //! port** (`rpc_port + RPC_AUTH_PORT_OFFSET`). Before a coordinator opens
 //! the real `--rpc` connection, it first connects there, receives a fresh
-//! random nonce, and sends back `HMAC-SHA256(rpc_shared_secret, nonce)`. A
-//! match temporarily admits that source IP (`admit_peer`, `RPC_ADMISSION_TTL`)
-//! — the allowlist proxy then requires a *live* admission in addition to
+//! random nonce, and sends back an `HMAC-SHA256` admission MAC over that
+//! nonce. A match temporarily admits that source IP (`admit_peer`,
+//! `RPC_ADMISSION_TTL`). Since v2 (issue #646) the MAC is bound to the
+//! dialed auth-port endpoint and a role tag, and verified in constant
+//! time, so a handshake relayed through an attacker endpoint cannot
+//! obtain admission — the allowlist proxy then requires a *live* admission in addition to
 //! the static IP allowlist for that source before splicing the real
 //! connection through. A fresh nonce per handshake means a captured
 //! response can't be replayed against a later connection.
@@ -108,15 +111,71 @@ const RPC_AUTH_CLIENT_TIMEOUT: Duration = Duration::from_secs(3);
 const RPC_NONCE_LEN: usize = 16;
 const RPC_MAC_LEN: usize = 32; // HMAC-SHA256 output size
 
-/// Computes `HMAC-SHA256(secret, nonce)` — shared by the server-side
-/// handshake handler (verifying a client's response) and `admit_via_secret`
-/// (producing one). HMAC accepts a key of any length per RFC 2104 (long
-/// keys are hashed down internally), so this never fails in practice.
-fn compute_hmac(secret: &str, nonce: &[u8]) -> Vec<u8> {
+/// Domain-separation tag for the v2 RPC-admission MAC. The v1 handshake
+/// keyed `HMAC-SHA256(secret, nonce)` over the raw nonce with no role label
+/// or endpoint binding, which allowed a challenge-relay attack: an attacker
+/// on an allowlisted subnet could relay a victim contributor's nonce to a
+/// coordinator that was dialing the attacker, and forward the coordinator's
+/// MAC back to the victim — gaining admission without knowing the secret
+/// (issue #646). The v2 MAC binds the handshake to the dialed endpoint and
+/// a role tag, so a MAC produced for one endpoint never verifies at
+/// another, and MACs from other protocols/roles can't be replayed here.
+const RPC_ADMISSION_CONTEXT_V2: &[u8] = b"ghostlink-rpc-admission-v2";
+
+/// Role tag mixed into the admission MAC. Only the dialing side (the
+/// coordinator, via `admit_via_secret`) produces a MAC in this handshake,
+/// but the tag is included so that if a mutual handshake is added later,
+/// each direction's MAC is cryptographically distinct (issue #646).
+const RPC_ADMISSION_ROLE_CLIENT: &[u8] = b"client";
+
+/// Builds the keyed HMAC state for the v2 admission handshake, shared by
+/// the server-side verifier and the client-side producer so the two can
+/// never drift. Every field is length-prefixed so no combination of values
+/// can encode another combination's MAC input. HMAC accepts a key of any
+/// length per RFC 2104 (long keys are hashed down internally), so this
+/// never fails in practice.
+///
+/// `endpoint` is the auth-port socket address **as dialed** — the client
+/// binds the address it connected to, and the server binds its own
+/// `local_addr()` for the accepted connection. A relayed challenge fails
+/// verification because the two endpoints differ.
+fn admission_mac_state(secret: &str, nonce: &[u8], endpoint: &SocketAddr) -> HmacSha256 {
     let mut mac = HmacSha256::new_from_slice(secret.as_bytes())
         .expect("HMAC-SHA256 accepts a key of any length, per RFC 2104");
-    mac.update(nonce);
-    mac.finalize().into_bytes().to_vec()
+    for field in [
+        RPC_ADMISSION_CONTEXT_V2,
+        RPC_ADMISSION_ROLE_CLIENT,
+        endpoint.to_string().as_bytes(),
+        nonce,
+    ] {
+        mac.update(&(field.len() as u64).to_be_bytes());
+        mac.update(field);
+    }
+    mac
+}
+
+/// Computes the v2 endpoint-bound admission MAC for `endpoint`.
+fn compute_admission_mac(secret: &str, nonce: &[u8], endpoint: &SocketAddr) -> Vec<u8> {
+    admission_mac_state(secret, nonce, endpoint)
+        .finalize()
+        .into_bytes()
+        .to_vec()
+}
+
+/// Constant-time verification of a received admission MAC via
+/// `Mac::verify_slice`, matching `discovery.rs`'s existing practice. The v1
+/// code compared `Vec<u8> == [u8; 32]`, which short-circuits on the first
+/// differing byte and leaks MAC-prefix agreement through timing (issue #646
+/// finding 2).
+fn verify_admission_mac(
+    secret: &str,
+    nonce: &[u8],
+    endpoint: &SocketAddr,
+    response: &[u8],
+) -> bool {
+    admission_mac_state(secret, nonce, endpoint)
+        .verify_slice(response)
+        .is_ok()
 }
 
 static RPC_ADMISSIONS: OnceLock<Arc<Mutex<HashMap<IpAddr, Instant>>>> = OnceLock::new();
@@ -1187,12 +1246,21 @@ async fn serve_rpc_auth_port(listener: TcpListener, secret: String) -> std::io::
 }
 
 /// One handshake, server side: send a fresh random nonce, read back the
-/// client's `HMAC-SHA256(secret, nonce)`, compare. Returns `Ok(true/false)`
-/// for a completed handshake (match or mismatch) so the caller can log each
-/// case at the right severity; `Err` only for a real I/O or timeout
-/// failure. Never logs the secret, nonce, or MAC.
+/// client's endpoint-bound v2 admission MAC, and verify it in constant time
+/// against this listener's own local endpoint (the address as dialed). A MAC
+/// relayed from a handshake at a different endpoint fails verification even
+/// with the correct secret and nonce (issue #646 finding 2). Returns
+/// `Ok(true/false)` for a completed handshake (match or mismatch) so the
+/// caller can log each case at the right severity; `Err` only for a real
+/// I/O or timeout failure. Never logs the secret, nonce, or MAC.
 async fn handle_auth_handshake(mut stream: TcpStream, secret: &str) -> std::io::Result<bool> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // The endpoint the client dialed, as seen from this accepted connection.
+    // Binding the MAC to it is what makes the challenge-relay attack fail:
+    // a coordinator tricked into dialing the attacker computes its MAC for
+    // the *attacker's* endpoint, which never verifies here.
+    let local_endpoint = stream.local_addr()?;
 
     let nonce: [u8; RPC_NONCE_LEN] = rand::random();
     tokio::time::timeout(RPC_AUTH_HANDSHAKE_TIMEOUT, stream.write_all(&nonce))
@@ -1208,8 +1276,7 @@ async fn handle_auth_handshake(mut stream: TcpStream, secret: &str) -> std::io::
             std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out reading MAC")
         })??;
 
-    let expected = compute_hmac(secret, &nonce);
-    let matched = expected == response;
+    let matched = verify_admission_mac(secret, &nonce, &local_endpoint, &response);
 
     let ack = [u8::from(matched)];
     // Best-effort ack — if the client already hung up, the outcome (and the
@@ -1235,7 +1302,10 @@ pub async fn admit_via_secret(peer_ip: IpAddr, peer_rpc_port: u16, secret: &str)
         let mut stream = TcpStream::connect(auth_addr).await?;
         let mut nonce = [u8::default(); RPC_NONCE_LEN];
         stream.read_exact(&mut nonce).await?;
-        let mac = compute_hmac(secret, &nonce);
+        // v2 admission MAC, bound to the endpoint we actually dialed — the
+        // contributor verifies against its own local endpoint, so a MAC
+        // relayed to/from a different endpoint never verifies (issue #646).
+        let mac = compute_admission_mac(secret, &nonce, &auth_addr);
         stream.write_all(&mac).await?;
         let mut ack = [0u8; 1];
         stream.read_exact(&mut ack).await?;
@@ -2562,19 +2632,34 @@ mod tests {
     }
 
     #[test]
-    fn compute_hmac_is_deterministic_and_distinguishes_secret_and_nonce() {
+    fn admission_mac_is_deterministic_and_binds_secret_nonce_and_endpoint() {
         let nonce: [u8; RPC_NONCE_LEN] = std::array::from_fn(|idx| (idx as u8) ^ 0xA5);
-        let a = compute_hmac("secret-a", &nonce);
-        let b = compute_hmac("secret-a", &nonce);
-        let c = compute_hmac("secret-b", &nonce);
+        let endpoint: SocketAddr = "198.51.100.7:52052".parse().unwrap();
+        let a = compute_admission_mac("secret-a", &nonce, &endpoint);
+        let b = compute_admission_mac("secret-a", &nonce, &endpoint);
+        let c = compute_admission_mac("secret-b", &nonce, &endpoint);
         let other_nonce: [u8; RPC_NONCE_LEN] =
             std::array::from_fn(|idx| (idx as u8).wrapping_add(0x33));
-        let d = compute_hmac("secret-a", &other_nonce);
+        let d = compute_admission_mac("secret-a", &other_nonce, &endpoint);
+        let other_endpoint: SocketAddr = "198.51.100.7:52053".parse().unwrap();
+        let e = compute_admission_mac("secret-a", &nonce, &other_endpoint);
+        let other_ip_endpoint: SocketAddr = "198.51.100.8:52052".parse().unwrap();
+        let g = compute_admission_mac("secret-a", &nonce, &other_ip_endpoint);
 
-        assert_eq!(a, b, "same secret + nonce must produce the same MAC");
+        assert_eq!(a, b, "same inputs must produce the same MAC");
         assert_ne!(a, c, "different secret must change the MAC");
         assert_ne!(a, d, "different nonce must change the MAC");
+        assert_ne!(a, e, "different endpoint port must change the MAC");
+        assert_ne!(a, g, "different endpoint IP must change the MAC");
         assert_eq!(a.len(), RPC_MAC_LEN);
+        assert!(
+            verify_admission_mac("secret-a", &nonce, &endpoint, &a),
+            "verification must accept a MAC for the same endpoint"
+        );
+        assert!(
+            !verify_admission_mac("secret-a", &nonce, &other_endpoint, &a),
+            "verification must reject a MAC bound to a different endpoint"
+        );
     }
 
     #[tokio::test]
@@ -2593,7 +2678,7 @@ mod tests {
         let mut client = TcpStream::connect(auth_addr).await.unwrap();
         let mut nonce = [u8::default(); RPC_NONCE_LEN];
         client.read_exact(&mut nonce).await.unwrap();
-        let correct_mac = compute_hmac("correct-horse", &nonce);
+        let correct_mac = compute_admission_mac("correct-horse", &nonce, &auth_addr);
         client.write_all(&correct_mac).await.unwrap();
         let mut ack = [0u8; 1];
         client.read_exact(&mut ack).await.unwrap();
@@ -2605,13 +2690,47 @@ mod tests {
         let mut client2 = TcpStream::connect(auth_addr).await.unwrap();
         let mut nonce2 = [u8::default(); RPC_NONCE_LEN];
         client2.read_exact(&mut nonce2).await.unwrap();
-        let wrong_mac = compute_hmac("totally-wrong", &nonce2);
+        let wrong_mac = compute_admission_mac("totally-wrong", &nonce2, &auth_addr);
         client2.write_all(&wrong_mac).await.unwrap();
         let mut ack2 = [0u8; 1];
         client2.read_exact(&mut ack2).await.unwrap();
         assert_eq!(
             ack2[0], 0,
             "a wrong secret must not be acknowledged as a match"
+        );
+    }
+
+    #[tokio::test]
+    async fn auth_handshake_rejects_relayed_mac_bound_to_a_different_endpoint() {
+        // Issue #646 finding 2 (challenge-relay attack): an attacker who
+        // gets a coordinator to run `admit_via_secret` against the
+        // attacker's own address can relay the victim contributor's nonce
+        // to the coordinator and forward the coordinator's MAC back. With
+        // the v1 MAC (bare nonce only) that forwarded MAC verified and the
+        // attacker gained admission without knowing the secret. The v2 MAC
+        // binds the dialed endpoint, so the coordinator's MAC — computed
+        // for the *attacker's* endpoint — must be rejected by the victim,
+        // even with the correct secret and the victim's real nonce.
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let victim_auth_addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_rpc_auth_port(listener, "correct-horse".to_string()));
+
+        // The endpoint the attacker would have the coordinator dial.
+        let attacker_endpoint: SocketAddr = "198.51.100.66:52052".parse().unwrap();
+
+        let mut client = TcpStream::connect(victim_auth_addr).await.unwrap();
+        let mut nonce = [u8::default(); RPC_NONCE_LEN];
+        client.read_exact(&mut nonce).await.unwrap();
+        // Exactly what the relayed coordinator would send back: a MAC under
+        // the real secret, over the victim's real nonce, but bound to the
+        // endpoint the coordinator was tricked into dialing.
+        let relayed_mac = compute_admission_mac("correct-horse", &nonce, &attacker_endpoint);
+        client.write_all(&relayed_mac).await.unwrap();
+        let mut ack = [0u8; 1];
+        client.read_exact(&mut ack).await.unwrap();
+        assert_eq!(
+            ack[0], 0,
+            "a MAC bound to a different endpoint must be rejected (challenge relay)"
         );
     }
 

@@ -7,6 +7,10 @@ All notable changes to Ghostlink Studio are documented here.
 
 ## [Unreleased]
 
+### Security
+
+- **RPC admission handshake v2: endpoint-bound MAC, constant-time verification** (`crates/ghost-link/src/rpc_cluster.rs`): the `rpc_shared_secret` auth-port handshake MAC is now domain-separated (`ghostlink-rpc-admission-v2`) and bound to a role tag and the dialed auth-port endpoint (`ip:port`), and the server verifies it with `Hmac::verify_slice` (constant time) instead of a short-circuiting `==`. This closes the challenge-relay attack from issue #646: an attacker on an allowlisted subnet can no longer relay a victim contributor's nonce to a coordinator dialing the attacker and replay the coordinator's MAC back to gain a 300s admission, because a MAC bound to the attacker's endpoint never verifies at the victim's. Wire-format change: mixed-version handshakes fail closed (rejected and excluded), no v1 downgrade.
+
 ## [3.0.0] - 2026-12-13
 
 ### Added
