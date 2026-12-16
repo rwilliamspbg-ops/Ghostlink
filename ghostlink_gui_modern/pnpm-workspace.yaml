@@ -1,7 +1,6 @@
 # pnpm 10+ reads settings (including overrides) from pnpm-workspace.yaml.
 # Kept so the pnpm lockfile stays patched even though CI installs with npm.
 overrides:
-  dompurify: 3.5.1
-  follow-redirects: 1.16.3
-  postcss-selector-parser: 6.1.6
-  zod: 4.6.7
+  axios: 1.22.0
+  cross-spawn: 7.1.2
+  source-map-js: 1.3.0
