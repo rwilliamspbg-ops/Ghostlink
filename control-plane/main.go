@@ -1,8 +1,10 @@
 package main
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -31,21 +33,21 @@ func requireControlPlaneAuth(w http.ResponseWriter, r *http.Request, expectedTok
 
 	authHeader := strings.TrimSpace(r.Header.Get("Authorization"))
 	if authHeader == "" {
-		w.Header().Set("WWW-Authenticate", `******"Ghostlink Control Plane"`)
+		w.Header().Set("WWW-Authenticate", `Bearer realm="Ghostlink Control Plane"`)
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return false
 	}
 
 	const bearerPrefix = "Bearer "
 	if !strings.HasPrefix(authHeader, bearerPrefix) {
-		w.Header().Set("WWW-Authenticate", `******"Ghostlink Control Plane"`)
+		w.Header().Set("WWW-Authenticate", `Bearer realm="Ghostlink Control Plane"`)
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return false
 	}
 
 	providedToken := strings.TrimSpace(strings.TrimPrefix(authHeader, bearerPrefix))
-	if providedToken != expectedToken {
-		w.Header().Set("WWW-Authenticate", `******"Ghostlink Control Plane"`)
+	if subtle.ConstantTimeCompare([]byte(providedToken), []byte(expectedToken)) != 1 {
+		w.Header().Set("WWW-Authenticate", `Bearer realm="Ghostlink Control Plane"`)
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return false
 	}
@@ -240,6 +242,12 @@ func main() {
 		port = "8000"
 	}
 
+	host := strings.TrimSpace(os.Getenv("GHOSTLINK_CONTROL_PLANE_HOST"))
+	if host == "" {
+		host = "127.0.0.1"
+	}
+	addr := net.JoinHostPort(host, port)
+
 	backendURL := os.Getenv("GHOSTLINK_BACKEND_URL")
 	if backendURL == "" {
 		backendURL = "http://127.0.0.1:8003"
@@ -265,7 +273,7 @@ func main() {
 
 	handler := buildHandler(backendURL, rateLimit, time.Duration(rateWindowSec)*time.Second, apiKey, guiDistDir)
 
-	log.Printf("Ghostlink Control Plane starting on :%s", port)
+	log.Printf("Ghostlink Control Plane starting on %s", addr)
 	log.Printf("Proxying GUI/API routes to backend: %s", backendURL)
 	log.Printf("Rate limit: %d requests / %ds per client", rateLimit, rateWindowSec)
 	if info, err := os.Stat(guiDistDir); err == nil && info.IsDir() {
@@ -273,7 +281,7 @@ func main() {
 	} else {
 		log.Printf("No built GUI found at %s — run the Vite dev server for the GUI, or `npm run build` + set GHOSTLINK_GUI_DIST_DIR for a standalone binary", guiDistDir)
 	}
-	if err := http.ListenAndServe(":"+port, handler); err != nil {
+	if err := http.ListenAndServe(addr, handler); err != nil {
 		log.Fatalf("Server failed: %v", err)
 	}
 }

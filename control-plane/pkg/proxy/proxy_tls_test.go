@@ -124,3 +124,72 @@ func TestNoServiceUnavailableForReachableLoopbackTLS(t *testing.T) {
 	}
 	_ = tls.VersionTLS12 // keep the crypto/tls import meaningful for future cases
 }
+
+func TestForwardRewritesForwardingHeaders(t *testing.T) {
+	type captured struct {
+		xff       []string
+		realIP    string
+		forwarded string
+	}
+	ch := make(chan captured, 1)
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ch <- captured{
+			xff:       append([]string(nil), r.Header.Values("X-Forwarded-For")...),
+			realIP:    r.Header.Get("X-Real-Ip"),
+			forwarded: r.Header.Get("Forwarded"),
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer backend.Close()
+
+	p := NewChatProxy(backend.URL)
+	req := httptest.NewRequest(http.MethodGet, "/api/security/bootstrap", nil)
+	req.RemoteAddr = "203.0.113.9:54321"
+	req.Header.Set("X-Forwarded-For", "127.0.0.1")
+	req.Header.Set("X-Real-Ip", "127.0.0.1")
+	req.Header.Set("Forwarded", "for=127.0.0.1")
+
+	rec := httptest.NewRecorder()
+	p.HandleBackendProxy(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("proxy returned %d before reaching backend: %s", rec.Code, rec.Body.String())
+	}
+
+	got := <-ch
+	if len(got.xff) != 1 || got.xff[0] != "203.0.113.9" {
+		t.Fatalf("X-Forwarded-For must be exactly [203.0.113.9], got %v", got.xff)
+	}
+	if got.realIP != "" {
+		t.Fatalf("X-Real-Ip must be stripped, got %q", got.realIP)
+	}
+	if got.forwarded != "" {
+		t.Fatalf("Forwarded must be stripped, got %q", got.forwarded)
+	}
+}
+
+func TestForwardRewritesIPv6Peer(t *testing.T) {
+	ch := make(chan []string, 1)
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ch <- append([]string(nil), r.Header.Values("X-Forwarded-For")...)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer backend.Close()
+
+	p := NewChatProxy(backend.URL)
+	req := httptest.NewRequest(http.MethodGet, "/api/security/bootstrap", nil)
+	req.RemoteAddr = "[2001:db8::1]:54321"
+	req.Header.Set("X-Forwarded-For", "::1")
+
+	rec := httptest.NewRecorder()
+	p.HandleBackendProxy(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("proxy returned %d before reaching backend: %s", rec.Code, rec.Body.String())
+	}
+
+	got := <-ch
+	if len(got) != 1 || got[0] != "2001:db8::1" {
+		t.Fatalf("X-Forwarded-For must be exactly [2001:db8::1], got %v", got)
+	}
+}

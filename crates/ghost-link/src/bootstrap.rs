@@ -89,13 +89,13 @@ fn peer_is_loopback(addr: &std::net::SocketAddr, forwarded_for: Option<&str>) ->
     let Some(ff) = forwarded_for else {
         return true;
     };
-    // Take the left-most entry: the original client, not the closest proxy.
-    let first = ff.split(',').next().unwrap_or("").trim();
-    match first.parse::<IpAddr>() {
+    // Take the right-most entry: the authoritative peer IP written by the
+    // local control-plane proxy, not any spoofed left-most value supplied by
+    // the client. Fail closed on an empty or unparseable header.
+    let last = ff.rsplit(',').next().unwrap_or("").trim();
+    match last.parse::<IpAddr>() {
         Ok(ip) => ip.is_loopback(),
-        // Unparseable or absent client address: fall back to "the peer is
-        // loopback", which is what we already established.
-        Err(_) => true,
+        Err(_) => false,
     }
 }
 
@@ -254,6 +254,36 @@ mod tests {
         let code = issue_code();
         // Local control-plane forwarding a loopback client: allowed.
         assert!(redeem(&code, &loopback_v4(), Some("127.0.0.1")).is_ok());
+    }
+
+    #[test]
+    fn garbage_forwarded_from_loopback_peer_is_refused() {
+        let _guard = test_guard();
+        let code = issue_code();
+        assert!(redeem(&code, &loopback_v4(), Some("garbage")).is_err());
+        assert!(redeem(&code, &loopback_v4(), Some("")).is_err());
+    }
+
+    #[test]
+    fn remote_forwarded_from_loopback_peer_is_refused() {
+        let _guard = test_guard();
+        let code = issue_code();
+        assert!(redeem(&code, &loopback_v4(), Some("10.0.0.5")).is_err());
+    }
+
+    #[test]
+    fn chained_forwarded_right_most_remote_is_refused() {
+        let _guard = test_guard();
+        let code = issue_code();
+        // rsplit takes the right-most entry: "10.0.0.5" is remote, not loopback.
+        assert!(redeem(&code, &loopback_v4(), Some("127.0.0.1, 10.0.0.5")).is_err());
+    }
+
+    #[test]
+    fn ipv6_loopback_forwarded_is_honoured() {
+        let _guard = test_guard();
+        let code = issue_code();
+        assert!(redeem(&code, &loopback_v4(), Some("::1")).is_ok());
     }
 
     #[test]

@@ -8,8 +8,8 @@
 package ratelimit
 
 import (
+	"net"
 	"net/http"
-	"strings"
 	"sync"
 	"time"
 )
@@ -59,17 +59,17 @@ func (l *Limiter) Allow(key string) bool {
 	return true
 }
 
-// ClientKey derives a rate-limit key from a request: the first X-Forwarded-For
-// entry if present (this gateway may itself sit behind another proxy in some
-// deployments), otherwise the direct remote address.
+// ClientKey derives a rate-limit key from the direct peer IP.
+// X-Forwarded-For is intentionally ignored because the limiter runs before
+// the proxy on the inbound request and no trusted upstream proxy overwrites it.
+// Splitting the host strips the ephemeral source port (while keeping IPv6
+// intact) so multiple connections from the same IP share a single bucket.
 func ClientKey(r *http.Request) string {
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		if first, _, ok := strings.Cut(xff, ","); ok {
-			return strings.TrimSpace(first)
-		}
-		return strings.TrimSpace(xff)
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
 	}
-	return r.RemoteAddr
+	return host
 }
 
 // Middleware wraps next, rejecting requests over the limit with 429.
