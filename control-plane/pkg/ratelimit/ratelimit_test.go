@@ -111,3 +111,12 @@ func TestClientKeyXFFRotationNoBypass(t *testing.T) {
 		}
 	}
 }
+
+func TestClientKeyIPv6LinkLocalZone(t *testing.T) {
+	r := httptest.NewRequest("GET", "/", nil)
+	r.RemoteAddr = "[fe80::1%eth0]:54321"
+
+	if got := ClientKey(r); got != "fe80::1%eth0" {
+		t.Errorf("expected fe80::1%%eth0, got %q", got)
+	}
+}
