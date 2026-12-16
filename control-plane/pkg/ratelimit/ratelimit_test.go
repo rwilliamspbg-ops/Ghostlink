@@ -1,6 +1,7 @@
 package ratelimit
 
 import (
+	"fmt"
 	"net/http/httptest"
 	"testing"
 	"time"
@@ -51,21 +52,62 @@ func TestAllowResetsAfterWindowExpires(t *testing.T) {
 	}
 }
 
-func TestClientKeyPrefersForwardedFor(t *testing.T) {
+func TestClientKeyIgnoresForwardedFor(t *testing.T) {
 	r := httptest.NewRequest("GET", "/", nil)
 	r.RemoteAddr = "10.0.0.1:1234"
 	r.Header.Set("X-Forwarded-For", "203.0.113.5, 10.0.0.1")
 
-	if got := ClientKey(r); got != "203.0.113.5" {
-		t.Errorf("expected first X-Forwarded-For entry, got %q", got)
+	if got := ClientKey(r); got != "10.0.0.1" {
+		t.Errorf("X-Forwarded-For must be ignored; expected peer IP 10.0.0.1, got %q", got)
 	}
 }
 
-func TestClientKeyFallsBackToRemoteAddr(t *testing.T) {
+func TestClientKeyStripsPortAndFallsBackToRemoteAddr(t *testing.T) {
 	r := httptest.NewRequest("GET", "/", nil)
 	r.RemoteAddr = "10.0.0.1:1234"
+	if got := ClientKey(r); got != "10.0.0.1" {
+		t.Errorf("expected peer IP without port, got %q", got)
+	}
 
-	if got := ClientKey(r); got != "10.0.0.1:1234" {
-		t.Errorf("expected RemoteAddr fallback, got %q", got)
+	bare := httptest.NewRequest("GET", "/", nil)
+	bare.RemoteAddr = "10.0.0.1"
+	if got := ClientKey(bare); got != "10.0.0.1" {
+		t.Errorf("expected raw RemoteAddr fallback when no port is present, got %q", got)
+	}
+}
+
+func TestClientKeyIPv6(t *testing.T) {
+	r := httptest.NewRequest("GET", "/", nil)
+	r.RemoteAddr = "[::1]:12345"
+
+	if got := ClientKey(r); got != "::1" {
+		t.Errorf("expected ::1, got %q", got)
+	}
+}
+
+func TestClientKeySameIPDifferentPortsOneBucket(t *testing.T) {
+	l := New(2, time.Minute)
+	a := httptest.NewRequest("GET", "/", nil)
+	a.RemoteAddr = "10.0.0.5:40000"
+	b := httptest.NewRequest("GET", "/", nil)
+	b.RemoteAddr = "10.0.0.5:40001"
+
+	if !l.Allow(ClientKey(a)) || !l.Allow(ClientKey(b)) {
+		t.Fatal("first two requests should be allowed")
+	}
+	if l.Allow(ClientKey(a)) {
+		t.Fatal("same IP with different source ports must share a bucket")
+	}
+}
+
+func TestClientKeyXFFRotationNoBypass(t *testing.T) {
+	l := New(2, time.Minute)
+	for i := 0; i < 5; i++ {
+		r := httptest.NewRequest("GET", "/", nil)
+		r.RemoteAddr = "10.0.0.5:40000"
+		r.Header.Set("X-Forwarded-For", fmt.Sprintf("127.0.0.%d", i))
+		if i >= 2 && l.Allow(ClientKey(r)) {
+			t.Fatalf("X-Forwarded-For rotation bypassed rate limit at i=%d", i)
+		}
 	}
 }
