@@ -5,18 +5,22 @@ import { useAppStore } from './store';
 import fs from 'fs';
 import path from 'path';
 
-vi.mock('./api', () => ({
-  GhostlinkAPI: vi.fn().mockImplementation(() => ({
-    getModels: vi.fn().mockReturnValue(new Promise(() => {})), // pending
-    getHealth: vi.fn().mockReturnValue(new Promise(() => {})), // pending
-    getMetrics: vi.fn().mockReturnValue(new Promise(() => {})), // pending
-    getSessions: vi.fn().mockReturnValue(new Promise(() => {})), // pending
-    listSessions: vi.fn().mockReturnValue(new Promise(() => {})), // pending
-    getWorkers: vi.fn().mockReturnValue(new Promise(() => {})), // pending
-    listMcpServers: vi.fn().mockReturnValue(new Promise(() => {})), // pending
-    getSettings: vi.fn().mockReturnValue(new Promise(() => {})), // pending
-  })),
-}));
+vi.mock('./api', () => {
+  // Class-shaped mock: `new GhostlinkAPI(...)` must construct, so the
+  // implementation is a function returning the API surface (arrow functions
+  // cannot be used with `new` and fail under Vitest 5's mock semantics).
+  class GhostlinkAPI {
+    getModels = vi.fn().mockReturnValue(new Promise(() => {})); // pending
+    getHealth = vi.fn().mockReturnValue(new Promise(() => {})); // pending
+    getMetrics = vi.fn().mockReturnValue(new Promise(() => {})); // pending
+    getSessions = vi.fn().mockReturnValue(new Promise(() => {})); // pending
+    listSessions = vi.fn().mockReturnValue(new Promise(() => {})); // pending
+    getWorkers = vi.fn().mockReturnValue(new Promise(() => {})); // pending
+    listMcpServers = vi.fn().mockReturnValue(new Promise(() => {})); // pending
+    getSettings = vi.fn().mockReturnValue(new Promise(() => {})); // pending
+  }
+  return { GhostlinkAPI };
+});
 
 describe('App', () => {
   let mockSetApiBase: ReturnType<typeof vi.fn>;

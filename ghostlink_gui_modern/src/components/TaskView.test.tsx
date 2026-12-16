@@ -27,15 +27,20 @@ describe('TaskView', () => {
     });
 
     mockEventSourceInstances = [];
-    globalThis.EventSource = vi.fn().mockImplementation((url: string) => {
-      const instance = {
-        url,
-        close: vi.fn(),
-        onmessage: null,
-      };
-      mockEventSourceInstances.push(instance);
-      return instance;
-    }) as any;
+    // Function (not arrow) implementation: the code under test does
+    // `new EventSource(url)`, and arrow functions cannot be constructors
+    // under Vitest 5's mock semantics.
+    globalThis.EventSource = vi.fn(
+      function (this: unknown, url: string) {
+        const instance = {
+          url,
+          close: vi.fn(),
+          onmessage: null,
+        };
+        mockEventSourceInstances.push(instance);
+        return instance;
+      },
+    ) as any;
 
     mockApi = {
       getApiKey: vi.fn(),
