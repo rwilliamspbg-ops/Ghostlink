@@ -123,6 +123,7 @@ services:
       GHOSTLINK_DATA_DIR: "/tmp/data"
       GHOSTLINK_JWT_SECRET_PATH: "/tmp/jwt_secret.txt"
       PORT: "8000"
+      GHOSTLINK_CONTROL_PLANE_HOST: "0.0.0.0"
       GHOSTLINK_BACKEND_URL: https://ghostlink-api:8003
       GHOSTLINK_API_KEY_PATH: /shared/api_key.txt
     volumes:
