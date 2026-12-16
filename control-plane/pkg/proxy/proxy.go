@@ -123,6 +123,18 @@ func (p *ChatProxy) forward(w http.ResponseWriter, r *http.Request, path string)
 		return
 	}
 	req.Header = r.Header.Clone()
+	// Overwrite X-Forwarded-For with the authoritative peer IP (IPv6-safe) and
+	// strip alternate client-controlled forwarding headers so downstream
+	// loopback checks (such as ghost-link's bootstrap endpoint) cannot be spoofed.
+	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+		req.Header.Set("X-Forwarded-For", host)
+	} else if r.RemoteAddr != "" {
+		req.Header.Set("X-Forwarded-For", r.RemoteAddr)
+	} else {
+		req.Header.Del("X-Forwarded-For")
+	}
+	req.Header.Del("X-Real-Ip")
+	req.Header.Del("Forwarded")
 
 	client := p.Client
 	if client == nil {
