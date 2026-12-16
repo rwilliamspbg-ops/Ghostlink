@@ -2121,7 +2121,7 @@
           </label>
           <p class="installed-model-meta">Available models: {chatModelOptions.join(', ')}</p>
           <label>Prompt
-            <textarea bind:value={chatPrompt} placeholder="Ask something..." spellcheck="false" on:keydown={handleChatPromptKeydown} />
+            <textarea bind:value={chatPrompt} placeholder="Ask something..." spellcheck="false" on:keydown={handleChatPromptKeydown}></textarea>
           </label>
           <p class="model-connection-detail">Tip: press Ctrl/Cmd + Enter to generate.</p>
           <div class="chat-controls">
@@ -2211,7 +2211,7 @@
       </section>
       <section class="settings-editor">
         <p class="config-path">Target: {configPath || 'unresolved'}</p>
-        <textarea bind:value={configContent} spellcheck="false" />
+        <textarea bind:value={configContent} spellcheck="false"></textarea>
       </section>
     {:else}
       <header class="hero">
