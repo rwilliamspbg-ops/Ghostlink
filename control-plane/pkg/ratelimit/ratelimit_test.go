@@ -106,7 +106,11 @@ func TestClientKeyXFFRotationNoBypass(t *testing.T) {
 		r := httptest.NewRequest("GET", "/", nil)
 		r.RemoteAddr = "10.0.0.5:40000"
 		r.Header.Set("X-Forwarded-For", fmt.Sprintf("127.0.0.%d", i))
-		if i >= 2 && l.Allow(ClientKey(r)) {
+		allowed := l.Allow(ClientKey(r))
+		if i < 2 && !allowed {
+			t.Fatalf("request %d should be allowed under limit of 2", i)
+		}
+		if i >= 2 && allowed {
 			t.Fatalf("X-Forwarded-For rotation bypassed rate limit at i=%d", i)
 		}
 	}
