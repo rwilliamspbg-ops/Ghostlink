@@ -6,7 +6,7 @@ certifi==2026.11.20
 cryptography==51.0.1
 fastapi==0.167.0
 flake8==7.5.0
-mypy==2.4.1
+mypy==2.5.0
 psutil==6.1.0
 pyqtgraph==0.13.7
 pytest-asyncio==1.5.0
