@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -65,6 +66,40 @@ func newCertServer(t *testing.T) (*httptest.Server, *x509.Certificate) {
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		DNSNames:     []string{"localhost"},
 		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("create cert: %v", err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatalf("parse cert: %v", err)
+	}
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	srv.TLS = &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}}
+	srv.StartTLS()
+	return srv, cert
+}
+
+// newCertServerWithSANs starts a TLS server with a self-signed cert carrying
+// the given SANs and returns it with the leaf.
+func newCertServerWithSANs(t *testing.T, dnsNames []string, ips []net.IP) (*httptest.Server, *x509.Certificate) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(time.Now().UnixNano()),
+		Subject:      pkix.Name{CommonName: "ghostlink-test"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:     dnsNames,
+		IPAddresses:  ips,
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
 	if err != nil {
@@ -154,6 +189,42 @@ func TestNonLoopbackHTTPSUsesPinnedCert(t *testing.T) {
 	}
 	if tr.TLSClientConfig.VerifyPeerCertificate == nil {
 		t.Fatal("expected the peer certificate pin")
+	}
+}
+
+// The pinned cert is generated for the bind address and may not include the
+// backend URL host (e.g. a container alias); the leaf pin, not hostname
+// matching, is what gates the connection.
+func TestHTTPSBackendProxiedWhenURCHostNotInCert(t *testing.T) {
+	// Cert has only a DNS SAN, so the 127.0.0.1 URL host does not match it.
+	backend, _ := newCertServerWithSANs(t, []string{"localhost"}, nil)
+	defer backend.Close()
+
+	u, err := url.Parse(backend.URL)
+	if err != nil {
+		t.Fatalf("parse backend URL: %v", err)
+	}
+	backendURL := "https://" + u.Host
+	t.Setenv("GHOSTLINK_TLS_CERT_PATH", writeTempCert(t, backend))
+	p := mustProxy(t, backendURL)
+
+	tr, ok := p.Client.Transport.(*http.Transport)
+	if !ok || tr.TLSClientConfig == nil {
+		t.Fatal("expected a pinned TLS transport")
+	}
+	if tr.TLSClientConfig.VerifyPeerCertificate == nil {
+		t.Fatal("expected the peer certificate pin")
+	}
+
+	front := httptest.NewServer(http.HandlerFunc(p.HandleBackendProxy))
+	defer front.Close()
+	resp, err := http.Get(front.URL + "/health")
+	if err != nil {
+		t.Fatalf("proxied request failed: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 through the proxy, got %d", resp.StatusCode)
 	}
 }
 
