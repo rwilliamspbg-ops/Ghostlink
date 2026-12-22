@@ -31,6 +31,7 @@
   },
   "overrides": {
     "dompurify": "^3.5.1",
+    "es-toolkit": "1.53.1",
     "follow-redirects": "^1.16.3",
     "postcss-selector-parser": "^6.1.6",
     "zod": "^4.6.7"
