@@ -1,11 +1,11 @@
-FROM node:18-alpine as build
+FROM node:26.15.1-alpine AS build
 WORKDIR /app
 COPY package*.json ./
 RUN npm ci --legacy-peer-deps
 COPY . .
 RUN npm run build
 
-FROM node:18-alpine
+FROM node:26.15.1-alpine
 WORKDIR /app
 RUN npm install -g serve \
     && addgroup -g 10001 guiuser \

@@ -216,6 +216,14 @@ export interface CircuitBreakerState {
   lastFailureTime: number;
 }
 
+let unauthorizedHandler: (() => void) | null = null;
+
+/** Register a callback invoked when an unauthenticated request returns 401
+ * and no key is set (first run / key gate). Pass null to unregister. */
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  unauthorizedHandler = handler;
+}
+
 export class GhostlinkAPI {
   private http: AxiosInstance;
   private requestTimeout = [5000, 120000] as const;
@@ -258,6 +266,9 @@ export class GhostlinkAPI {
         return response;
       },
       (error) => {
+        if (error?.response?.status === 401 && !this.getApiKey()) {
+          unauthorizedHandler?.();
+        }
         this.recordFailure();
         return Promise.reject(error);
       }
@@ -582,7 +593,9 @@ export class GhostlinkAPI {
             // Terminal chunk: everything except `token`/`done` is per-turn
             // metadata the GUI renders suggestions and badges from.
             if (data.done === true) {
-              const { done: _done, token: _token, ...meta } = data;
+              const meta = { ...data };
+              delete meta.done;
+              delete meta.token;
               doneMeta = meta;
             }
           } catch {

@@ -147,7 +147,7 @@ export const TopologyMap: React.FC<TopologyMapProps> = ({ topology, className = 
         viewBox={`0 0 ${SVG_SIZE} ${SVG_SIZE}`}
         className="w-full h-auto"
         style={{ maxWidth: SVG_SIZE }}
-        role="img"
+        role="group"
         aria-label="Cluster topology map"
       >
         <defs>
@@ -211,7 +211,7 @@ export const TopologyMap: React.FC<TopologyMapProps> = ({ topology, className = 
           const isSelected = selectedNodeId === node.id;
           const isCoordinator = role === 'coordinator';
 
-          const titleText = `${node.label} (${role}) — ${
+          const nodeAriaLabel = `Node ${node.label} (${role}) — ${
             node.vram_gb > 0 ? `${node.vram_gb} GB VRAM` : `${node.system_memory_gb} GB System RAM`
           }. Click or press Enter to toggle details.`;
 
@@ -221,7 +221,7 @@ export const TopologyMap: React.FC<TopologyMapProps> = ({ topology, className = 
               onClick={() => handleNodeClick(node.id)}
               style={{ cursor: 'pointer' }}
               role="button"
-              aria-label={`Node ${node.label} (${role})`}
+              aria-label={nodeAriaLabel}
               aria-expanded={isSelected}
               tabIndex={0}
               onKeyDown={(e) => {
@@ -232,8 +232,6 @@ export const TopologyMap: React.FC<TopologyMapProps> = ({ topology, className = 
               }}
               className="focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 rounded-full"
             >
-              <title>{titleText}</title>
-
               {/* Pulse ring for active contributors */}
               {role === 'contributor' && (
                 <circle
@@ -287,16 +285,12 @@ export const TopologyMap: React.FC<TopologyMapProps> = ({ topology, className = 
                 filter="url(#node-glow)"
               />
 
-              {/* Node icon */}
+              {/* Node icon (plain SVG, no foreignObject integration point) */}
               <g transform={`translate(${pos.x - 12}, ${pos.y - 24})`}>
                 {isCoordinator ? (
-                  <foreignObject x={0} y={0} width={24} height={24}>
-                    <Server size={24} color={colors.stroke} />
-                  </foreignObject>
+                  <Server size={24} color={colors.stroke} />
                 ) : (
-                  <foreignObject x={0} y={0} width={24} height={24}>
-                    <Cpu size={24} color={colors.stroke} />
-                  </foreignObject>
+                  <Cpu size={24} color={colors.stroke} />
                 )}
               </g>
 

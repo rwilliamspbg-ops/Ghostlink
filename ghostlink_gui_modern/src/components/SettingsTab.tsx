@@ -556,7 +556,7 @@ export const SettingsTab: React.FC<{ api: GhostlinkAPI }> = ({ api }) => {
                       <span>
                         Backend is auto-detected at startup. Override with <code className="text-blue-400 bg-slate-800 px-1.5 py-0.5 rounded font-mono">GHOSTLINK_INFERENCE_BACKEND=native|ollama|vllm</code> env var.
                         {' '}
-                        <a href="https://github.com/ghostlink/ghostlink/blob/main/docs/RUNTIMES.md" target="_blank" rel="noopener noreferrer" className="text-blue-400 hover:underline ml-1">
+                        <a href="https://github.com/ghostlink/ghostlink/blob/main/docs/RUNTIMES.md" target="_blank" rel="noopener noreferrer" className="text-sky-300 underline underline-offset-1 hover:text-sky-200 ml-1">
                           Docs
                         </a>
                       </span>
