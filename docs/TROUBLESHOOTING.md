@@ -43,6 +43,14 @@ Kill existing processes:
   kill $(lsof -t -i:8000 -i:8003 -i:5173 -i:8080) 2>/dev/null || true
   ```
 
+## Machine runs out of memory / desktop app gets killed
+
+The launcher now refuses a model that cannot fit in RAM before loading it. If you still see the kernel OOM killer or a desktop app killed with SIGKILL:
+
+- A large GGUF plus a desktop app (e.g. Hermes) on a 15 GB machine exceeds RAM: the kernel kills the model server and the service manager kills the whole app scope. Close the desktop app, or use a smaller GGUF (the launcher warns when it falls back to the 15M demo).
+- Check free memory: `grep MemAvailable /proc/meminfo`. The launcher needs the model size + ~1 GB runtime + 1 GB headroom (3 GB when the Hermes desktop is running).
+- Force the check only if you know the model will not be fully resident: `GHOSTLINK_FORCE_LARGE_MODEL=1 ./launch.sh`.
+
 ## Distributed inference: a peer is discovered but never used
 
 In Ghostlink Phase 4+, check the **Cluster Topology / Workers** tab in the GUI. Every discovered peer card explicitly displays its role, build ID match status, secret handshake status, allowlist status, and an exact exclusion reason banner if it is not used in the placement plan.
