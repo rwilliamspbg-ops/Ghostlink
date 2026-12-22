@@ -704,7 +704,7 @@ declared 4.0 GB VRAM.
   — while the server reported `healthy`/HTTP 200 throughout, and
   throughput collapsed to 1.7 tok/s (vs 38.71 tok/s single-node, same
   file). Reproduced on a **second, unrelated single-file model**
-  (`gemma-4-E4B-it-Q4_K_M.gguf`, 4.97 GiB, not sharded — ruling out
+  (`gemma-4-E4B-it-Q4_K_M.gguf`, 4.977 GB / 4.64 GiB, not sharded — ruling out
   multi-part GGUF handling as the cause) with the same garbage pattern
   (`"’’’’’’’’’’’’’’’’’’’’"`). The 1.5B model in Result 1 above worked
   correctly through the identical distributed path on the identical

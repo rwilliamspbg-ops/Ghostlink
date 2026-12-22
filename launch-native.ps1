@@ -646,6 +646,15 @@ Write-Host "  API PID: $($apiProc.Id)   Control-plane PID: $($cpProc.Id)   GUI P
 Write-Host "  Logs: $LogDir"
 Write-Host ""
 
+# First-run key: the GUI gate needs it and it isn't surfaced anywhere else.
+if (Test-Path (Join-Path $RootDir "api_key.txt")) {
+    $key = Get-Content (Join-Path $RootDir "api_key.txt") -Raw
+    Write-Host "First Run" -ForegroundColor Yellow
+    Write-Host "  Paste this API key into the Ghostlink Studio key gate: $key" -ForegroundColor Cyan
+    Write-Host "  Saved in $(Join-Path $RootDir 'api_key.txt')" -ForegroundColor DarkGray
+    Write-Host ""
+}
+
 if ($OpenBrowser) {
     Start-Process "http://${ApiHost}:${GuiPort}"
 }
