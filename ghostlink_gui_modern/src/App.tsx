@@ -1,8 +1,9 @@
 import { useState, useEffect, useRef, lazy, Suspense } from 'react';
 import { Plus, ChevronRight, Menu, Cpu, Zap, Wifi, Search } from 'lucide-react';
 import { useAppStore } from './store';
-import { GhostlinkAPI } from './api';
+import { GhostlinkAPI, setUnauthorizedHandler } from './api';
 import { ErrorBoundary, OfflineBanner, useOnlineStatus } from './components/ErrorBoundary';
+import { KeyGate } from './components/KeyGate';
 import { CommandPalette, NAV_TABS } from './components/CommandPalette';
 import { Toaster } from './components/Toaster';
 import { resolveApiBase } from './config';
@@ -88,6 +89,9 @@ function App() {
   const setChatMessages = useAppStore((s) => s.setChatMessages);
   const [api, setApi] = useState<GhostlinkAPI | null>(null);
   const [isInitializing, setIsInitializing] = useState(true);
+  const [keyRequired, setKeyRequired] = useState(false);
+  const [keyError, setKeyError] = useState('');
+  const [keyVersion, setKeyVersion] = useState(0);
 
   const [sidebarOpen, setSidebarOpen] = useState(() =>
     typeof window === 'undefined' ? true : window.innerWidth >= 768
@@ -161,6 +165,32 @@ function App() {
     setApiBase(detectedApiBase);
     setApi(new GhostlinkAPI(detectedApiBase));
   }, [setApiBase]);
+
+  useEffect(() => {
+    if (!api) return;
+
+    // A 401 with no key set means the gateway/API needs credentials. Show the
+    // key gate instead of leaving the user with an empty shell and generic
+    // "Backend unreachable" errors (the first-run failure mode).
+    setUnauthorizedHandler(() => setKeyRequired(true));
+    return () => setUnauthorizedHandler(null);
+  }, [api]);
+
+  const handleSubmitKey = async (key: string): Promise<boolean> => {
+    if (!api) return false;
+    api.setApiKey(key);
+    const probe = await api.getModels();
+    if (probe.error) {
+      api.setApiKey('');
+      setKeyError('That key was not accepted. Check the API key and try again.');
+      return false;
+    }
+    setKeyError('');
+    setKeyRequired(false);
+    // Re-run the boot fetch block now that credentials are present.
+    setKeyVersion((v) => v + 1);
+    return true;
+  };
 
   useEffect(() => {
     if (!api) return;
@@ -254,7 +284,7 @@ function App() {
       clearInterval(metricsInterval);
       clearInterval(workersInterval);
     };
-  }, [api, setModels, setMetrics, setWorkers, setSessions, setBackendOnline, setActiveTab]);
+  }, [api, setModels, setMetrics, setWorkers, setSessions, setBackendOnline, setActiveTab, keyVersion]);
 
   const renderActiveTab = () => {
     if (!api) return <TabSkeleton />;
@@ -461,9 +491,10 @@ function App() {
           </Suspense>
         </main>
       </div>
-    </div>
-  </ErrorBoundary>
-);
+      </div>
+      {keyRequired && <KeyGate onSubmit={handleSubmitKey} error={keyError} />}
+    </ErrorBoundary>
+  );
 }
 
 export default App;

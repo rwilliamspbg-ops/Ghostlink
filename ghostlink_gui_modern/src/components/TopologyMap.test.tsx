@@ -87,7 +87,7 @@ const emptyTopology: ClusterTopology = {
 describe('TopologyMap', () => {
   it('renders the SVG topology map', () => {
     render(<TopologyMap topology={mockTopology} />);
-    expect(screen.getByRole('img', { name: /cluster topology map/i })).toBeInTheDocument();
+    expect(screen.getByRole('group', { name: /cluster topology map/i })).toBeInTheDocument();
   });
 
   it('renders all nodes with labels', () => {

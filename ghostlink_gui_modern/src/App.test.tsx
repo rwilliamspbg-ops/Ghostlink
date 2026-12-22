@@ -19,7 +19,7 @@ vi.mock('./api', () => {
     listMcpServers = vi.fn().mockReturnValue(new Promise(() => {})); // pending
     getSettings = vi.fn().mockReturnValue(new Promise(() => {})); // pending
   }
-  return { GhostlinkAPI };
+  return { GhostlinkAPI, setUnauthorizedHandler: vi.fn() };
 });
 
 describe('App', () => {

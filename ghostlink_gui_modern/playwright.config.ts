@@ -8,7 +8,9 @@ export default defineConfig({
   workers: 1,
   reporter: 'html',
   use: {
-    baseURL: 'http://localhost:5173',
+    // scripts/e2e-stack.sh points this at the Vite dev server on 5173; the
+    // control-plane it proxies to is E2E_GATEWAY_URL (default :8000).
+    baseURL: process.env.E2E_BASE_URL ?? 'http://127.0.0.1:5173',
     trace: 'on-first-retry',
   },
   projects: [
