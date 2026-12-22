@@ -192,6 +192,131 @@ get_api_scheme() {
     fi
 }
 
+# Write runtime settings.json/models.json that match the model we just selected.
+# On a clean clone neither exists (or the settings point at a model that is not
+# installed), and ghost-link would otherwise start with an empty model_path /
+# empty catalog while llama-server already loaded a model. The GUI/API then
+# disagree about the active model and the first chat fails. This rewrites the
+# runtime state (gitignored) with the selected model and a catalog of local
+# GGUF files, preserving any other user settings keys.
+prepare_runtime_settings() {
+    if ! command -v node >/dev/null 2>&1; then
+        echo -e "  ${RED}✗${NC} node is required to write the runtime settings overlay" >&2
+        return 1
+    fi
+    MODEL_FILE="$MODEL_FILE" \
+    MODELS_DIR="$PROJECT_ROOT/models" \
+    SETTINGS_FILE="$PROJECT_ROOT/settings.json" \
+    MODELS_JSON="$PROJECT_ROOT/models.json" \
+    BACKEND_HOST="$BACKEND_HOST" \
+    BACKEND_PORT="$BACKEND_PORT" \
+    LLAMA_PORT="$LLAMA_PORT" \
+    THREADS="$THREADS" \
+    CTX_SIZE="$CTX_SIZE" \
+    node --input-type=module -e '
+import fs from "fs";
+import path from "path";
+
+const {
+  MODEL_FILE: modelFile,
+  MODELS_DIR: modelsDir,
+  SETTINGS_FILE: settingsFile,
+  MODELS_JSON: modelsJson,
+  BACKEND_HOST: backendHost,
+  BACKEND_PORT: backendPort,
+  LLAMA_PORT: llamaPort,
+  THREADS: threads,
+  CTX_SIZE: ctxSize,
+} = process.env;
+
+let base = {};
+try { base = JSON.parse(fs.readFileSync(settingsFile, "utf8")); } catch { base = {}; }
+
+const defaults = {
+  inference_backend: "native",
+  native_engine: "llama_server",
+  ngl: -1,
+  model_path: "",
+  lora_path: "",
+  models_dir: modelsDir,
+  llama_server_url: `http://127.0.0.1:${llamaPort}`,
+  vllm_base_url: "http://127.0.0.1:8000",
+  vllm_api_key: "",
+  llama_port: Number(llamaPort),
+  api_host: backendHost,
+  api_port: Number(backendPort),
+  gui_port: 5173,
+  threads: Number(threads),
+  ctx_size: Number(ctxSize),
+  parallel_slots: 1,
+  temperature: 0.7,
+  top_p: 0.9,
+  top_k: 40,
+  repeat_penalty: 1.1,
+  max_tokens: 2048,
+  chat_exec_tokens: 1024,
+  chat_micro_batch: 4,
+  tcp_max_inflight: 256,
+  discovery_listen: "0.0.0.0:45885",
+  discovery_broadcast: "255.255.255.255:45885",
+  discovery_auth_token: "",
+  tcp_auth_token: "",
+  xdp_interface: "eth0",
+  enable_tls: base.enable_tls === undefined ? true : base.enable_tls,
+  enable_rpc_tls: false,
+  distributed_inference: base.distributed_inference === undefined ? false : base.distributed_inference,
+  contribute_compute: base.contribute_compute === undefined ? false : base.contribute_compute,
+  rpc_port: 50052,
+  rpc_allowed_peers: [],
+  rpc_shared_secret: base.rpc_shared_secret ?? "",
+  rpc_allow_unknown_build_id: false,
+  require_cluster_offload: false,
+  ngl_auto: false,
+  ctx_size_auto: false,
+  threads_auto: false,
+  batch_size: null,
+  ubatch_size: null,
+  kv_cache_type: "q4_0",
+  flash_attention: true,
+  mlock: null,
+  no_mmap: null,
+};
+
+const settings = {
+  ...defaults,
+  ...base,
+  model_path: modelFile,
+  models_dir: modelsDir,
+  llama_server_url: `http://127.0.0.1:${llamaPort}`,
+  api_host: backendHost,
+  api_port: Number(backendPort),
+  threads: Number(threads),
+  ctx_size: Number(ctxSize),
+  enable_tls: base.enable_tls === undefined ? true : base.enable_tls,
+};
+fs.writeFileSync(settingsFile, JSON.stringify(settings, null, 2));
+
+const files = fs.readdirSync(modelsDir).filter((f) => f.endsWith(".gguf")).sort();
+const entries = files.map((f) => {
+  const full = path.join(modelsDir, f);
+  const st = fs.statSync(full);
+  return {
+    name: f.replace(/\.gguf$/, ""),
+    size_gb: Number((st.size / 1e9).toFixed(6)),
+    model_type: "LLM",
+    quantization: "unknown",
+    status: "Ready",
+    local_path: full,
+  };
+});
+entries.sort((a, b) => (b.local_path === modelFile) - (a.local_path === modelFile));
+fs.writeFileSync(modelsJson, JSON.stringify(entries, null, 2));
+' || {
+        echo -e "  ${RED}✗${NC} Failed to write runtime settings/models.json" >&2
+        return 1
+    }
+}
+
 # Animated typing effect
 type_text() {
     local text="$1"
@@ -253,6 +378,14 @@ EOF
 }
 
 # System info panel
+# Safe NVIDIA probe: nvidia-smi can exist without a working driver (as on
+# this machine) and print a multi-line error to stdout, which used to be
+# captured as a GPU name/VRAM and crash arithmetic in detect_gpu.
+nvidia_gpu_name() {
+    command -v nvidia-smi >/dev/null 2>&1 || return 1
+    nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1
+}
+
 show_system_info() {
 echo -e "${BLUE}┌─ System Information ─────────────────────────────────────────────────────────────┐${NC}"
 echo -e "${BLUE}│${NC}  ${WHITE}OS:${NC}           $(uname -s) $(uname -r) ($(uname -m))"
@@ -292,7 +425,7 @@ else
     local _ram=$(awk '/MemTotal/ {printf "%.0f", $2/1048576}' /proc/meminfo 2>/dev/null || echo '?')
     echo -e "${BLUE}│${NC}  ${WHITE}RAM:${NC}          ${_ram} GB"
 fi
-echo -e "${BLUE}│${NC}  ${WHITE}GPU:${NC}           $(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1 || echo 'detecting...')"
+echo -e "${BLUE}│${NC}  ${WHITE}GPU:${NC}           $(nvidia_gpu_name || echo 'detecting...')"
 if [[ -n "$NPU_DETECTED" ]]; then
     echo -e "${BLUE}│${NC}  ${WHITE}NPU:${NC}           $NPU_DETECTED"
 fi
@@ -321,10 +454,13 @@ detect_gpu() {
     
     # NVIDIA CUDA
     if command -v nvidia-smi >/dev/null 2>&1; then
-        gpu_name=$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1)
+        gpu_name=$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1 || true)
         if [ -n "$gpu_name" ]; then
-            vram_mib=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -1)
-            local vram_gb=$(( vram_mib / 1024 ))
+            vram_mib=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -1 || true)
+            local vram_gb=0
+            if [[ "${vram_mib:-}" =~ ^[0-9]+$ ]]; then
+                vram_gb=$(( vram_mib / 1024 ))
+            fi
             echo -e "  ${GREEN}╡${NC} ${WHITE}GPU${NC}          ${GREEN}NVIDIA: $gpu_name (${vram_gb} GB)${NC}"
             GPU_NAME="$gpu_name"
             gpu_vendor="nvidia"
@@ -899,9 +1035,23 @@ resolve_model_file() {
         echo "$GHOSTLINK_MODEL_FILE"
         return 0
     fi
+    # Respect the user's configured model when it exists (settings.json is
+    # runtime state, gitignored). Without this the launcher can pick a tiny
+    # demo model while the API's current_model still points at a larger one,
+    # producing confusing model/context mismatches on first chat.
+    local configured=""
+    if [ -f "$PROJECT_ROOT/settings.json" ]; then
+        configured=$(sed -n 's/.*"model_path"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$PROJECT_ROOT/settings.json" | head -1)
+    fi
+    if [ -n "$configured" ]; then
+        case "$configured" in
+            /*) [ -f "$configured" ] && { echo "$configured"; return 0; } ;;
+            *) [ -f "$PROJECT_ROOT/$configured" ] && { echo "$PROJECT_ROOT/$configured"; return 0; } ;;
+        esac
+    fi
     for candidate in \
-        "$PROJECT_ROOT/models/Llama-3.2-1B-Instruct-IQ3_M.gguf" \
         "$PROJECT_ROOT/models/gemma-4-E4B-it-Q4_K_M.gguf" \
+        "$PROJECT_ROOT/models/Llama-3.2-1B-Instruct-IQ3_M.gguf" \
         "$PROJECT_ROOT/models/Llama-3.2-3B-Instruct-IQ3_M.gguf" \
         "$PROJECT_ROOT/models/tinyllama-1.1b-chat-v1.0.Q2_K.gguf" \
         "$PROJECT_ROOT/models/stories15M-q4_0.gguf"
@@ -986,6 +1136,68 @@ download_prebuilt_llama() {
     echo "$dest/llama-server"
 }
 
+# Memory preflight for large models. A multi-GB model next to a desktop app on
+# a 15 GB box gets OOM-killed: the kernel SIGKILLs llama-server and systemd
+# then kills the whole app scope, taking the desktop down as collateral
+# (observed 2026-12-22: llama-server at 10.1-10.2 GB RSS, app scope OOM-killed).
+# Abort here with the arithmetic instead of discovering it in the kernel log.
+memory_preflight() {
+    local model_file=$1 model_bytes=$2
+    local avail_kb need_kb headroom_kb limit_kb cg_path cg_max_kb=""
+    local hermes=0 model_gb avail_gb need_gb headroom_gb
+
+    avail_kb=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo 2>/dev/null)
+    [ -n "${avail_kb:-}" ] || avail_kb=0
+
+    # A cgroup memory cap (systemd scope/container) is a hard ceiling too.
+    cg_path=$(awk -F: '/^0::/ {print $3}' /proc/self/cgroup 2>/dev/null)
+    if [ -n "${cg_path:-}" ] && [ -r "/sys/fs/cgroup${cg_path}/memory.max" ]; then
+        cg_max_kb=$(cat "/sys/fs/cgroup${cg_path}/memory.max" 2>/dev/null)
+        case "$cg_max_kb" in
+            ''|max|'[infinity]') cg_max_kb="" ;;
+            *) cg_max_kb=$(( cg_max_kb / 1024 )) ;;
+        esac
+    fi
+
+    if pgrep -f 'apps/desktop/release/linux-unpacked/Hermes' >/dev/null 2>&1; then
+        hermes=1
+    fi
+
+    # 1 GiB for server/context/KV overhead; 2 GiB extra when the Hermes
+    # desktop is running (shares RAM and, when launched from its terminal,
+    # the same systemd scope as the model server).
+    need_kb=$(( model_bytes / 1024 + 1024 * 1024 ))
+    headroom_kb=$(( 1024 * 1024 ))
+    if [ "$hermes" = "1" ]; then
+        headroom_kb=$(( headroom_kb + 2 * 1024 * 1024 ))
+    fi
+
+    limit_kb=$avail_kb
+    if [ -n "$cg_max_kb" ] && [ "$cg_max_kb" -lt "$limit_kb" ]; then
+        limit_kb=$cg_max_kb
+    fi
+
+    if [ "${GHOSTLINK_FORCE_LARGE_MODEL:-0}" = "1" ]; then
+        return 0
+    fi
+
+    if [ $(( limit_kb - headroom_kb )) -lt "$need_kb" ]; then
+        model_gb=$(awk -v b="$model_bytes" 'BEGIN{printf "%.1f", b/1073741824}')
+        avail_gb=$(awk -v k="$limit_kb" 'BEGIN{printf "%.1f", k/1048576}')
+        need_gb=$(awk -v k="$need_kb" 'BEGIN{printf "%.1f", k/1048576}')
+        headroom_gb=$(awk -v k="$headroom_kb" 'BEGIN{printf "%.1f", k/1048576}')
+        echo -e "  ${RED}✗${NC} Not enough memory to load ${BOLD}$(basename "$model_file")${NC} (${model_gb} GB)." >&2
+        echo -e "  ${DIM}Need ~${need_gb} GB (model + 1 GB runtime) plus ${headroom_gb} GB headroom; only ${avail_gb} GB available.${NC}" >&2
+        if [ "$hermes" = "1" ]; then
+            echo -e "  ${YELLOW}The Hermes desktop app is running on this machine; it shares RAM with this model server.${NC}" >&2
+        fi
+        echo -e "  ${DIM}Close the Hermes desktop (or pick a smaller GGUF) and re-run.${NC}" >&2
+        echo -e "  ${DIM}Override only if you know the model will not be fully resident: GHOSTLINK_FORCE_LARGE_MODEL=1 ./launch.sh${NC}" >&2
+        return 1
+    fi
+    return 0
+}
+
 # Animated service startup
 start_services() {
     cd "$PROJECT_ROOT" || return 1
@@ -995,7 +1207,6 @@ start_services() {
     local BACKEND_HOST="${GHOSTLINK_API_HOST:-127.0.0.1}"
     local BACKEND_PORT="${GHOSTLINK_API_PORT:-8003}"
     local API_SCHEME
-    API_SCHEME=$(get_api_scheme)
     local GUI_PORT="${GUI_PORT:-5173}"
     local CONTROL_PLANE_PORT="${GHOSTLINK_CONTROL_PLANE_PORT:-8000}"
     local LLAMA_PORT="${GHOSTLINK_LLAMA_SERVER_PORT:-8080}"
@@ -1210,6 +1421,10 @@ start_services() {
         fi
         MODEL_ALIAS=$(basename "$MODEL_FILE" .gguf)
 
+        if [ "$MODEL_ALIAS" = "stories15M-q4_0" ]; then
+            echo -e "  ${YELLOW}⚠${NC} Tiny demo model (15M params, 128-token context). For real chats, open ${BOLD}Models${NC} and load a larger GGUF."
+        fi
+
         # Model file size in GB, used below to cap ngl/ctx down for large
         # models on an integrated GPU regardless of the VRAM tier -- `stat`'s
         # flag differs between GNU (Linux) and BSD (macOS) coreutils, hence
@@ -1218,6 +1433,13 @@ start_services() {
         MODEL_SIZE_BYTES=$(stat -c%s "$MODEL_FILE" 2>/dev/null || stat -f%z "$MODEL_FILE" 2>/dev/null || echo 0)
         if [ "${MODEL_SIZE_BYTES:-0}" -gt 0 ] 2>/dev/null; then
             MODEL_SIZE_GB=$(( MODEL_SIZE_BYTES / 1073741824 ))
+        fi
+
+        # Refuse a model that cannot fit in RAM plus headroom before loading
+        # it: on a 15 GB box a 10 GB model with the desktop app open gets
+        # OOM-killed and takes the whole app scope down with it.
+        if ! memory_preflight "$MODEL_FILE" "$MODEL_SIZE_BYTES"; then
+            return 1
         fi
 
         # A large model on the Vulkan backend (lspci-detected AMD/Intel iGPU,
@@ -1298,6 +1520,15 @@ start_services() {
             echo -e "  ${RED}✗${NC} Model not readable: $MODEL_FILE"
             return 1
         fi
+
+        # Pin the API settings/model catalog to this exact model before the API
+        # starts. A clean clone has no settings.json/models.json (or settings
+        # pointing at a model that is not installed), which otherwise leaves the
+        # API with an empty current model/catalog while llama-server loads one.
+        prepare_runtime_settings || return 1
+        # Re-read the scheme from the runtime settings we just wrote (a clean
+        # clone defaults to TLS; an existing settings.json may say HTTP).
+        API_SCHEME=$(get_api_scheme)
 
         env LD_LIBRARY_PATH="$(dirname "$LLAMA_SERVER_BIN"):${LD_LIBRARY_PATH:-}" \
         "$LLAMA_SERVER_BIN" \
@@ -1714,10 +1945,26 @@ echo ""
 echo -e "${DIM}Press ${BOLD}Ctrl+C${NC} ${DIM}to stop all services${NC}"
 echo -e "${DIM}Logs: /tmp/ghostlink_*.log${NC}"
 echo ""
+
+# First-run key: the GUI gate needs it and it isn't surfaced anywhere else.
+local api_key_path="${GHOSTLINK_API_KEY_PATH:-$PROJECT_ROOT/api_key.txt}"
+if [ -f "$api_key_path" ]; then
+    local api_key
+    api_key=$(cat "$api_key_path" 2>/dev/null || true)
+    if [ -n "$api_key" ]; then
+        echo -e "${YELLOW}┌─ First Run ───────────────────────────────────────────────────────────────────┐${NC}"
+        echo -e "${YELLOW}│${NC}  Paste this API key into the Ghostlink Studio key gate: ${CYAN}${api_key}${NC}"
+        echo -e "${YELLOW}│${NC}  Saved in ${DIM}${api_key_path}${NC}"
+        echo -e "${YELLOW}└────────────────────────────────────────────────────────────────────────────────────┘${NC}"
+        echo ""
+    fi
+fi
 }
 
-# Cleanup on exit
+# Cleanup on exit. Preserve the original exit status: a failed launch
+# must not report success just because the EXIT trap ran.
 cleanup() {
+    local status=$?
     echo -e "\n${YELLOW}Shutting down services...${NC}"
     [ -n "${GUI_PID:-}" ] && kill $GUI_PID 2>/dev/null && wait $GUI_PID 2>/dev/null || true
     [ -n "${API_PID:-}" ] && kill $API_PID 2>/dev/null && wait $API_PID 2>/dev/null || true
@@ -1731,7 +1978,7 @@ cleanup() {
     echo -e "${GREEN}✓${NC} All services stopped."
     echo -e "${SHOW_CURSOR}"
     tput cnorm 2>/dev/null
-    exit 0
+    exit "$status"
 }
 
 trap cleanup EXIT INT TERM
@@ -1772,9 +2019,21 @@ main() {
     echo -e "${BLUE}└────────────────────────────────────────────────────────────────────────────────────┘${NC}"
     echo ""
     check_components
-    start_services || { cleanup; exit 1; }
+    start_services || exit 1
     show_success
-    
+
+    # Open the GUI once the services are up (opt out with GHOSTLINK_NO_BROWSER=1).
+    if [ "${GHOSTLINK_NO_BROWSER:-0}" != "1" ]; then
+        local gui_url="http://127.0.0.1:${GUI_PORT:-5173}"
+        if command -v xdg-open >/dev/null 2>&1; then
+            (xdg-open "$gui_url" >/dev/null 2>&1 &)
+        elif command -v open >/dev/null 2>&1; then
+            (open "$gui_url" >/dev/null 2>&1 &)
+        elif command -v powershell.exe >/dev/null 2>&1; then
+            (powershell.exe -NoProfile -Command "Start-Process '$gui_url'" >/dev/null 2>&1 &)
+        fi
+    fi
+
     # Keep running until Ctrl+C
     wait
 }
