@@ -1,17 +1,27 @@
 package proxy
 
 import (
+	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/pem"
+	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 )
 
-// writeTempCert writes a httptest TLS server's certificate to a temp file and
-// returns its path, so the pinned-pool path can be exercised without depending on
+// writeTempCert writes a TLS server's certificate to a temp file and returns
+// its path, so the pinned-cert path can be exercised without depending on
 // ghost-link's on-disk cert being present.
 func writeTempCert(t *testing.T, srv *httptest.Server) string {
 	t.Helper()
@@ -19,37 +29,81 @@ func writeTempCert(t *testing.T, srv *httptest.Server) string {
 	if cert == nil {
 		t.Fatal("test server has no certificate")
 	}
-	dir := t.TempDir()
-	path := filepath.Join(dir, "tls_cert.pem")
-	f, err := os.Create(path)
-	if err != nil {
-		t.Fatalf("create temp cert: %v", err)
-	}
-	defer f.Close()
-	if err := pem.Encode(f, &pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw}); err != nil {
-		t.Fatalf("encode temp cert: %v", err)
+	path := filepath.Join(t.TempDir(), "tls_cert.pem")
+	if err := os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw}), 0o600); err != nil {
+		t.Fatalf("write temp cert: %v", err)
 	}
 	return path
 }
 
-// The backend serves TLS whenever settings.enable_tls is set, which includes
-// loopback, and presents a self-signed cert. Before this was handled, every
-// proxied request to an https loopback backend failed cert verification and came
-// back as "Backend unreachable" (503).
-func TestLoopbackHTTPSBackendIsProxied(t *testing.T) {
+// mustProxy builds a proxy and fails the test if the upstream cannot be
+// trusted (e.g. HTTPS with no pinned certificate).
+func mustProxy(t *testing.T, backendURL string) *ChatProxy {
+	t.Helper()
+	p, err := NewChatProxy(backendURL)
+	if err != nil {
+		t.Fatalf("NewChatProxy(%s): %v", backendURL, err)
+	}
+	return p
+}
+
+// newCertServer starts a TLS server with a freshly generated self-signed
+// certificate (httptest reuses one shared cert, which would make a wrong-pin
+// test meaningless) and returns the server and its leaf certificate.
+func newCertServer(t *testing.T) (*httptest.Server, *x509.Certificate) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(time.Now().UnixNano()),
+		Subject:      pkix.Name{CommonName: "ghostlink-test"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:     []string{"localhost"},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("create cert: %v", err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatalf("parse cert: %v", err)
+	}
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	srv.TLS = &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}}
+	srv.StartTLS()
+	return srv, cert
+}
+
+func mustCert(t *testing.T, srv *httptest.Server) *x509.Certificate {
+	t.Helper()
+	c := srv.Certificate()
+	if c == nil {
+		t.Fatal("TLS server has no certificate")
+	}
+	return c
+}
+
+// An HTTPS backend must be proxied when its certificate is the pinned one.
+// Previously this failed cert verification (and every request came back 503)
+// whenever the gateway ran from a directory other than the one containing
+// tls_cert.pem, or when the backend hostname didn't match the cert SANs.
+func TestHTTPSBackendIsProxiedWithPinnedCert(t *testing.T) {
 	backend := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	}))
 	defer backend.Close()
 
-	// httptest serves its own throwaway cert, so point the pinned pool at that
-	// cert instead of ghost-link's on-disk one. Same code path, real verification.
-	oldPath := backendCertPath
-	backendCertPath = writeTempCert(t, backend)
-	defer func() { backendCertPath = oldPath }()
-
-	p := NewChatProxy(backend.URL)
+	t.Setenv("GHOSTLINK_TLS_CERT_PATH", writeTempCert(t, backend))
+	p := mustProxy(t, backend.URL)
 
 	tr, ok := p.Client.Transport.(*http.Transport)
 	if !ok {
@@ -57,10 +111,10 @@ func TestLoopbackHTTPSBackendIsProxied(t *testing.T) {
 	}
 	cfg := tr.TLSClientConfig
 	if cfg == nil {
-		t.Fatal("loopback https backend must carry a TLS config pinning ghost-link's cert")
+		t.Fatal("HTTPS backend must carry a TLS config pinning ghost-link's cert")
 	}
-	if cfg.InsecureSkipVerify {
-		t.Fatal("verification must stay enabled; the cert is pinned, not trusted blindly")
+	if cfg.VerifyPeerCertificate == nil {
+		t.Fatal("expected a peer-certificate pin (VerifyPeerCertificate)")
 	}
 	if cfg.RootCAs == nil {
 		t.Fatal("expected a pinned RootCAs pool holding ghost-link's self-signed cert")
@@ -82,47 +136,52 @@ func TestLoopbackHTTPSBackendIsProxied(t *testing.T) {
 	}
 }
 
-// The relaxation must not leak to a non-loopback https backend, where the cert
-// is expected to be verifiable.
-func TestNonLoopbackHTTPSKeepsVerification(t *testing.T) {
-	p := NewChatProxy("https://192.0.2.10:8003")
-	if tr, ok := p.Client.Transport.(*http.Transport); ok && tr.TLSClientConfig != nil {
-		t.Fatal("non-loopback https backend must use default system roots, not a pinned pool")
-	}
-}
-
-// A plaintext http backend must be untouched.
-func TestHTTPBackendHasNoTLSConfig(t *testing.T) {
-	p := NewChatProxy("http://127.0.0.1:8003")
-	if tr, ok := p.Client.Transport.(*http.Transport); ok && tr.TLSClientConfig != nil {
-		t.Fatal("http backend must not carry a TLS config at all")
-	}
-}
-
-// Guard against the exact regression: an https loopback backend must not produce
-// the 503 that forward() emits when client.Do errors.
-func TestNoServiceUnavailableForReachableLoopbackTLS(t *testing.T) {
+// The pinned transport is not loopback-specific: the cert is generated for the
+// bind address, which may not match a container/service alias, so the
+// control-plane pins the leaf instead of relying on hostname verification.
+func TestNonLoopbackHTTPSUsesPinnedCert(t *testing.T) {
 	backend := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte("ok"))
 	}))
 	defer backend.Close()
 
-	oldPath := backendCertPath
-	backendCertPath = writeTempCert(t, backend)
-	defer func() { backendCertPath = oldPath }()
+	t.Setenv("GHOSTLINK_TLS_CERT_PATH", writeTempCert(t, backend))
+	p := mustProxy(t, backend.URL)
 
-	p := NewChatProxy(backend.URL)
-	req := httptest.NewRequest(http.MethodGet, "/api/metrics", nil)
+	tr, ok := p.Client.Transport.(*http.Transport)
+	if !ok || tr.TLSClientConfig == nil {
+		t.Fatal("expected a pinned TLS transport for an HTTPS backend")
+	}
+	if tr.TLSClientConfig.VerifyPeerCertificate == nil {
+		t.Fatal("expected the peer certificate pin")
+	}
+}
+
+// A plaintext HTTP backend must be untouched.
+func TestHTTPBackendHasNoTLSConfig(t *testing.T) {
+	p := mustProxy(t, "http://127.0.0.1:8003")
+	if tr, ok := p.Client.Transport.(*http.Transport); ok && tr.TLSClientConfig != nil {
+		t.Fatal("http backend must not carry a TLS config at all")
+	}
+}
+
+// Guard against the original regression: a reachable TLS backend must not
+// produce the 503 that forward() emits when client.Do errors.
+func TestNo503ForReachableTLSBackend(t *testing.T) {
+	backend := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer backend.Close()
+
+	t.Setenv("GHOSTLINK_TLS_CERT_PATH", writeTempCert(t, backend))
+	p := mustProxy(t, backend.URL)
+
 	rec := httptest.NewRecorder()
-	p.HandleBackendProxy(rec, req)
+	p.HandleBackendProxy(rec, httptest.NewRequest(http.MethodGet, "/api/metrics", nil))
 
-	if rec.Code == http.StatusServiceUnavailable {
-		t.Fatalf("proxy returned 503 for a reachable loopback TLS backend: %q", rec.Body.String())
-	}
 	if rec.Code != http.StatusOK {
-		t.Fatalf("expected 200, got %d", rec.Code)
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
 	}
-	_ = tls.VersionTLS12 // keep the crypto/tls import meaningful for future cases
 }
 
 func TestForwardRewritesForwardingHeaders(t *testing.T) {
@@ -142,7 +201,7 @@ func TestForwardRewritesForwardingHeaders(t *testing.T) {
 	}))
 	defer backend.Close()
 
-	p := NewChatProxy(backend.URL)
+	p := mustProxy(t, backend.URL)
 	req := httptest.NewRequest(http.MethodGet, "/api/security/bootstrap", nil)
 	req.RemoteAddr = "203.0.113.9:54321"
 	req.Header.Set("X-Forwarded-For", "127.0.0.1")
@@ -176,7 +235,7 @@ func TestForwardRewritesIPv6Peer(t *testing.T) {
 	}))
 	defer backend.Close()
 
-	p := NewChatProxy(backend.URL)
+	p := mustProxy(t, backend.URL)
 	req := httptest.NewRequest(http.MethodGet, "/api/security/bootstrap", nil)
 	req.RemoteAddr = "[2001:db8::1]:54321"
 	req.Header.Set("X-Forwarded-For", "::1")
@@ -191,5 +250,40 @@ func TestForwardRewritesIPv6Peer(t *testing.T) {
 	got := <-ch
 	if len(got) != 1 || got[0] != "2001:db8::1" {
 		t.Fatalf("X-Forwarded-For must be exactly [2001:db8::1], got %v", got)
+	}
+}
+
+// A missing pin must fail at construction time, not degrade to system roots on
+// every request.
+func TestMissingPinFailsFast(t *testing.T) {
+	t.Setenv("GHOSTLINK_TLS_CERT_PATH", filepath.Join(t.TempDir(), "missing.pem"))
+	if _, err := NewChatProxy("https://127.0.0.1:8003"); err == nil {
+		t.Fatal("expected NewChatProxy to fail when HTTPS backend has no pinned certificate")
+	}
+}
+
+// A valid TLS endpoint presenting a different certificate than the pin must be
+// rejected, not silently trusted.
+func TestWrongPinnedCertIsRejected(t *testing.T) {
+	pinned, _ := newCertServer(t)
+	defer pinned.Close()
+	other, _ := newCertServer(t)
+	defer other.Close()
+
+	if bytes.Equal(pinned.Certificate().Raw, mustCert(t, other).Raw) {
+		t.Fatal("test setup: servers share a certificate, cannot test rejection")
+	}
+
+	t.Setenv("GHOSTLINK_TLS_CERT_PATH", writeTempCert(t, pinned))
+	p := mustProxy(t, other.URL)
+
+	rec := httptest.NewRecorder()
+	p.HandleBackendProxy(rec, httptest.NewRequest(http.MethodGet, "/api/metrics", nil))
+
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 for a certificate that does not match the pin, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "backend unreachable") {
+		t.Fatalf("expected an upstream_error body, got %s", rec.Body.String())
 	}
 }

@@ -152,6 +152,7 @@ ghostlink_memory.db
 # llama.cpp prebuilt binaries (downloaded, not source) and locally-fetched
 # GGUF weights. Neither belongs in the repo.
 tools/llama.cpp/
+bin/
 models/nomic-embed-text*.gguf
 
 # RAG indexes and memory stores are derived, machine-local, and disposable.

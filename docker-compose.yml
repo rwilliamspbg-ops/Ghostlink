@@ -79,9 +79,14 @@ services:
       GHOSTLINK_NATIVE_ENGINE: llama_server
       GHOSTLINK_LLAMA_SERVER_URL: http://llama-server:8080/completion
       GHOSTLINK_API_KEY_PATH: /shared/api_key.txt
+      # Share the generated self-signed cert with the control-plane so it can
+      # pin it (the gateway no longer guesses the cert path from its cwd).
+      GHOSTLINK_TLS_CERT_PATH: /tls/tls_cert.pem
+      GHOSTLINK_TLS_KEY_PATH: /tls/tls_key.pem
     volumes:
       - ghostlink-api-key:/shared
       - ghostlink-state:/state
+      - ghostlink-tls:/tls
     networks:
       - ghostlink-network
     depends_on:
@@ -126,8 +131,11 @@ services:
       GHOSTLINK_CONTROL_PLANE_HOST: "0.0.0.0"
       GHOSTLINK_BACKEND_URL: https://ghostlink-api:8003
       GHOSTLINK_API_KEY_PATH: /shared/api_key.txt
+      # Pin the API's self-signed cert (shared via the ghostlink-tls volume).
+      GHOSTLINK_TLS_CERT_PATH: /tls/tls_cert.pem
     volumes:
       - ghostlink-api-key:/shared
+      - ghostlink-tls:/tls:ro
     networks:
       - ghostlink-network
     depends_on:
@@ -243,3 +251,4 @@ networks:
 volumes:
   ghostlink-api-key:
   ghostlink-state:
+  ghostlink-tls:
