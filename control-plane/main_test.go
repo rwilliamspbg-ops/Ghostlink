@@ -10,8 +10,17 @@ import (
 	"time"
 )
 
+func testHandler(t *testing.T, backend string, limit int, window time.Duration, apiKey, dist string) http.Handler {
+	t.Helper()
+	h, err := buildHandler(backend, limit, window, apiKey, dist)
+	if err != nil {
+		t.Fatalf("buildHandler(%q): %v", backend, err)
+	}
+	return h
+}
+
 func TestHealthEndpoint(t *testing.T) {
-	handler := buildHandler("http://127.0.0.1:19999", 1000, time.Second, "", "")
+	handler := testHandler(t, "http://127.0.0.1:19999", 1000, time.Second, "", "")
 
 	req := httptest.NewRequest("GET", "/health", nil)
 	w := httptest.NewRecorder()
@@ -37,7 +46,7 @@ func TestHealthEndpoint(t *testing.T) {
 }
 
 func TestHealthRejectsPost(t *testing.T) {
-	handler := buildHandler("http://127.0.0.1:19999", 1000, time.Second, "", "")
+	handler := testHandler(t, "http://127.0.0.1:19999", 1000, time.Second, "", "")
 
 	req := httptest.NewRequest("POST", "/health", nil)
 	w := httptest.NewRecorder()
@@ -58,7 +67,7 @@ func TestWorkersProxiesToBackend(t *testing.T) {
 	}))
 	defer backend.Close()
 
-	handler := buildHandler(backend.URL, 1000, time.Second, "", "")
+	handler := testHandler(t, backend.URL, 1000, time.Second, "", "")
 
 	req := httptest.NewRequest("GET", "/api/workers", nil)
 	w := httptest.NewRecorder()
@@ -80,7 +89,7 @@ func TestWorkersProxiesToBackend(t *testing.T) {
 func TestCORSHeaders(t *testing.T) {
 	os.Unsetenv("GHOSTLINK_ALLOWED_ORIGINS")
 
-	handler := buildHandler("http://127.0.0.1:19999", 1000, time.Second, "", "")
+	handler := testHandler(t, "http://127.0.0.1:19999", 1000, time.Second, "", "")
 
 	req := httptest.NewRequest("OPTIONS", "/api/models", nil)
 	w := httptest.NewRecorder()
@@ -102,7 +111,7 @@ func TestCORSAllowedOriginsConfig(t *testing.T) {
 		_ = os.Unsetenv("GHOSTLINK_ALLOWED_ORIGINS")
 	})
 
-	handler := buildHandler("http://127.0.0.1:19999", 1000, time.Second, "", "")
+	handler := testHandler(t, "http://127.0.0.1:19999", 1000, time.Second, "", "")
 
 	// 1. Allowed origin OPTIONS request
 	req1 := httptest.NewRequest("OPTIONS", "/api/models", nil)
@@ -150,7 +159,7 @@ func TestRateLimitingBlocksExcessRequests(t *testing.T) {
 	}))
 	defer backend.Close()
 
-	handler := buildHandler(backend.URL, 2, time.Minute, "", "")
+	handler := testHandler(t, backend.URL, 2, time.Minute, "", "")
 
 	makeReq := func() int {
 		req := httptest.NewRequest("GET", "/health", nil)
@@ -172,7 +181,7 @@ func TestRateLimitingBlocksExcessRequests(t *testing.T) {
 }
 
 func TestRateLimitingIsolatesByClient(t *testing.T) {
-	handler := buildHandler("http://127.0.0.1:19999", 1, time.Minute, "", "")
+	handler := testHandler(t, "http://127.0.0.1:19999", 1, time.Minute, "", "")
 
 	req1 := httptest.NewRequest("GET", "/health", nil)
 	req1.RemoteAddr = "10.0.0.1:1111"
@@ -204,7 +213,7 @@ func TestStreamingResponsesAreFlushed(t *testing.T) {
 	}))
 	defer backend.Close()
 
-	handler := buildHandler(backend.URL, 1000, time.Second, "", "")
+	handler := testHandler(t, backend.URL, 1000, time.Second, "", "")
 
 	req := httptest.NewRequest("POST", "/api/inference/chat", nil)
 	w := httptest.NewRecorder()
@@ -236,7 +245,7 @@ func TestControlPlaneMutationsRequireBearerToken(t *testing.T) {
 	}))
 	defer backend.Close()
 
-	handler := buildHandler(backend.URL, 1000, time.Second, "", "")
+	handler := testHandler(t, backend.URL, 1000, time.Second, "", "")
 
 	body := []byte(`{"id":"secured-node"}`)
 	createReq := httptest.NewRequest("POST", "/api/workers", bytes.NewReader(body))
@@ -304,7 +313,7 @@ func TestServesBuiltGUIWhenDistDirPresent(t *testing.T) {
 		t.Fatalf("write fixture index.html: %v", err)
 	}
 
-	handler := buildHandler("http://127.0.0.1:19999", 1000, time.Second, "", distDir)
+	handler := testHandler(t, "http://127.0.0.1:19999", 1000, time.Second, "", distDir)
 
 	req := httptest.NewRequest("GET", "/", nil)
 	w := httptest.NewRecorder()
@@ -319,7 +328,7 @@ func TestServesBuiltGUIWhenDistDirPresent(t *testing.T) {
 }
 
 func TestNoStaticServingWhenDistDirAbsent(t *testing.T) {
-	handler := buildHandler("http://127.0.0.1:19999", 1000, time.Second, "", "/nonexistent/gui/dist")
+	handler := testHandler(t, "http://127.0.0.1:19999", 1000, time.Second, "", "/nonexistent/gui/dist")
 
 	req := httptest.NewRequest("GET", "/", nil)
 	w := httptest.NewRecorder()

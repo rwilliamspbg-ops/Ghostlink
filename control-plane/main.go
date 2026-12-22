@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/subtle"
 	"encoding/json"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -165,8 +166,16 @@ func envInt(key string, def int) int {
 // against a fake backend instead of a hand-rolled subset of it. apiKey may
 // be empty (see auth.Middleware) — auth still applies via the proxy
 // forwarding Authorization through to ghost-link either way.
-func buildHandler(backendURL string, rateLimit int, rateWindow time.Duration, apiKey string, guiDistDir string) http.Handler {
-	chatProxy := proxy.NewChatProxy(backendURL)
+func buildHandler(backendURL string, rateLimit int, rateWindow time.Duration, apiKey string, guiDistDir string) (http.Handler, error) {
+	chatProxy, err := proxy.NewChatProxy(backendURL)
+	if err != nil {
+		return nil, fmt.Errorf("building upstream client for %s: %w", backendURL, err)
+	}
+	if chatProxy.CertPath != "" {
+		log.Printf("TLS backend: pinning certificate %s", chatProxy.CertPath)
+	} else {
+		log.Printf("Proxying %s over plain HTTP (no TLS pin needed)", backendURL)
+	}
 	authToken := controlPlaneAuthToken()
 	withAuth := func(next http.HandlerFunc) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
@@ -178,13 +187,13 @@ func buildHandler(backendURL string, rateLimit int, rateWindow time.Duration, ap
 	}
 	limiter := ratelimit.New(rateLimit, rateWindow)
 
-	mux := http.NewServeMux()
+	apiMux := http.NewServeMux()
 
-	mux.HandleFunc("/v1/chat/completions", withAuth(chatProxy.HandleChatCompletions))
+	apiMux.HandleFunc("/v1/chat/completions", withAuth(chatProxy.HandleChatCompletions))
 	// OpenAI model list + any other /v1/* path
-	mux.HandleFunc("/v1/", withAuth(chatProxy.HandleBackendProxy))
+	apiMux.HandleFunc("/v1/", withAuth(chatProxy.HandleBackendProxy))
 
-	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+	apiMux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
@@ -199,7 +208,7 @@ func buildHandler(backendURL string, rateLimit int, rateWindow time.Duration, ap
 
 	// Every other GUI route — models, settings, sessions, workers, chat,
 	// MCP, metrics — proxies straight through to ghost-link's real backend.
-	mux.HandleFunc("/api/", withAuth(chatProxy.HandleBackendProxy))
+	apiMux.HandleFunc("/api/", withAuth(chatProxy.HandleBackendProxy))
 
 	// Serve the built GUI (ghostlink_gui_modern's `npm run build` output) for
 	// everything else, so a release binary can run standalone without `npm
@@ -210,10 +219,24 @@ func buildHandler(backendURL string, rateLimit int, rateWindow time.Duration, ap
 	// nonexistent tree. The GUI has no client-side router (no react-router
 	// dependency), so a plain file server with no SPA fallback is correct —
 	// every route the GUI shows is client-state, not a distinct URL.
+	//
+	// Static assets are deliberately outside the auth wrapper: the app shell
+	// must be downloadable before the user has a key, and the GUI renders a
+	// key gate when its first API call returns 401. Only /api/ and /v1/ are
+	// credentials-bearing.
+	apiHandler := auth.Middleware(apiKey)(limiter.Middleware(apiMux))
+	root := http.NewServeMux()
+	root.Handle("/api/", apiHandler)
+	root.Handle("/v1/", apiHandler)
+	root.Handle("/health", apiHandler)
 	if guiDistDir != "" {
 		if info, err := os.Stat(guiDistDir); err == nil && info.IsDir() {
-			mux.Handle("/", http.FileServer(http.Dir(guiDistDir)))
+			root.Handle("/", http.FileServer(http.Dir(guiDistDir)))
+		} else {
+			root.Handle("/", http.NotFoundHandler())
 		}
+	} else {
+		root.Handle("/", http.NotFoundHandler())
 	}
 
 	// auth runs inside cors (cors already fully short-circuits OPTIONS
@@ -221,7 +244,7 @@ func buildHandler(backendURL string, rateLimit int, rateWindow time.Duration, ap
 	// relative to preflight isn't in question here) and outside the rate
 	// limiter, so an unauthenticated request gets rejected before it
 	// consumes any of a client's rate-limit budget.
-	return loggingMiddleware(corsMiddleware(auth.Middleware(apiKey)(limiter.Middleware(mux))))
+	return loggingMiddleware(corsMiddleware(root)), nil
 }
 
 // defaultGuiDistDir resolves gui/dist next to the running binary — matching
@@ -271,7 +294,10 @@ func main() {
 		guiDistDir = defaultGuiDistDir()
 	}
 
-	handler := buildHandler(backendURL, rateLimit, time.Duration(rateWindowSec)*time.Second, apiKey, guiDistDir)
+	handler, err := buildHandler(backendURL, rateLimit, time.Duration(rateWindowSec)*time.Second, apiKey, guiDistDir)
+	if err != nil {
+		log.Fatalf("Ghostlink Control Plane: %v", err)
+	}
 
 	log.Printf("Ghostlink Control Plane starting on %s", addr)
 	log.Printf("Proxying GUI/API routes to backend: %s", backendURL)

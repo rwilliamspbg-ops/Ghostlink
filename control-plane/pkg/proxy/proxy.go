@@ -1,8 +1,13 @@
 package proxy
 
 import (
+	"bytes"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -22,21 +27,55 @@ var bufferPool = sync.Pool{
 	},
 }
 
-// backendCertPath is ghost-link's self-signed certificate, resolved the same way
-// crates/ghost-link/src/tls.rs::cert_path does so both sides agree on the file.
-var backendCertPath = func() string {
+// resolveBackendCertPath picks ghost-link's self-signed certificate.
+//
+// Resolution order:
+//  1. GHOSTLINK_TLS_CERT_PATH (explicit; wins even if the file is missing, so a
+//     deployment typo fails loudly instead of silently trusting another file)
+//  2. <dir containing the control-plane binary>/tls_cert.pem (release bundles
+//     ship the binary and gui/dist together; the cwd is not reliable under
+//     systemd/docker)
+//  3. ./tls_cert.pem (dev: `go run .` from the repo root, where the API wrote it)
+//
+// The old behaviour only checked the cwd, which made every proxied request fail
+// with a bare 503 whenever the gateway was started from any other directory.
+func resolveBackendCertPath() string {
 	if p := os.Getenv("GHOSTLINK_TLS_CERT_PATH"); p != "" {
 		return p
+	}
+	if exe, err := os.Executable(); err == nil {
+		cand := filepath.Join(filepath.Dir(exe), "tls_cert.pem")
+		if info, err := os.Stat(cand); err == nil && !info.IsDir() {
+			return cand
+		}
 	}
 	if wd, err := os.Getwd(); err == nil {
 		return filepath.Join(wd, "tls_cert.pem")
 	}
 	return "tls_cert.pem"
-}()
+}
 
-type ChatProxy struct {
-	BackendURL string
-	Client     *http.Client
+// loadPinnedCert loads the certificate the control-plane will trust for HTTPS
+// backends. The pin is the exact leaf certificate, not a CA: ghost-link uses a
+// self-signed cert per installation, so there is no chain to build.
+func loadPinnedCert() (cert *x509.Certificate, leafDER []byte, pool *x509.CertPool, path string, err error) {
+	path = resolveBackendCertPath()
+	pemBytes, err := os.ReadFile(path)
+	if err != nil {
+		return nil, nil, nil, path, fmt.Errorf("reading pinned TLS cert %s: %w (set GHOSTLINK_TLS_CERT_PATH or place tls_cert.pem next to the control-plane binary)", path, err)
+	}
+	block, _ := pem.Decode(pemBytes)
+	if block == nil {
+		return nil, nil, nil, path, fmt.Errorf("pinned TLS cert %s contains no PEM block", path)
+	}
+	parsed, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return nil, nil, nil, path, fmt.Errorf("parsing pinned TLS cert %s: %w", path, err)
+	}
+	cert = parsed
+	pool = x509.NewCertPool()
+	pool.AddCert(cert)
+	return cert, block.Bytes, pool, path, nil
 }
 
 // corsHeaders are owned by the gateway's corsMiddleware, not the upstream
@@ -49,51 +88,69 @@ var corsHeaders = map[string]bool{
 	http.CanonicalHeaderKey("Access-Control-Expose-Headers"):    true,
 }
 
-// loopbackCertPool builds a cert pool trusting exactly ghost-link's self-signed
-// certificate.
+// newBackendClient builds the HTTP client used for upstream requests.
 //
-// ghost-link serves TLS whenever settings.enable_tls is set, which includes
-// loopback: its listener choice is `enable_tls || !is_loopback_host(host)`. So a
-// loopback backend is HTTPS too, presenting the self-signed cert written to
-// tls_cert.pem (SANs: localhost, 127.0.0.1 — see crates/ghost-link/src/tls.rs).
-// A default http.Client fails verification against that cert and every forwarded
-// request comes back as "Backend unreachable" (503), while /health still reports
-// ok because that handler never uses this client.
-//
-// Trusting that one certificate is deliberate rather than InsecureSkipVerify:
-// verification stays ON, and the trust is pinned to a specific local cert instead
-// of disabled wholesale. A non-loopback backend keeps the system roots untouched.
-func loopbackCertPool() *x509.CertPool {
-	pool := x509.NewCertPool()
-	pem, err := os.ReadFile(backendCertPath)
+// For HTTPS it pins the exact self-signed certificate loaded from
+// loadPinnedCert and verifies the presented leaf against that pin. Hostname
+// verification is disabled only for this pinned certificate: ghost-link's cert
+// is generated for the bind address (localhost/127.0.0.1, or the non-loopback
+// bind host), which may not match a container/service alias, and pinning the
+// leaf is a stronger guarantee than trusting a public CA store for a private
+// install. A peer presenting any other certificate is rejected.
+func newBackendClient(backendURL string) (*http.Client, string, error) {
+	parsed, err := url.Parse(backendURL)
 	if err != nil {
-		return nil
+		return nil, "", fmt.Errorf("parsing backend URL %s: %w", backendURL, err)
 	}
-	if !pool.AppendCertsFromPEM(pem) {
-		return nil
+	if !strings.EqualFold(parsed.Scheme, "https") {
+		return &http.Client{}, "", nil
 	}
-	return pool
+	_, leafDER, pool, certPath, err := loadPinnedCert()
+	if err != nil {
+		return nil, "", err
+	}
+	client := &http.Client{Transport: &http.Transport{
+		TLSClientConfig: &tls.Config{
+			RootCAs:    pool,
+			MinVersion: tls.VersionTLS12,
+			// Required so Go does not reject the peer on name mismatch before
+			// VerifyPeerCertificate runs; the pin below is the actual check.
+			InsecureSkipVerify: true,
+			VerifyPeerCertificate: func(raw [][]byte, _ [][]*x509.Certificate) error {
+				if len(raw) == 0 {
+					return fmt.Errorf("backend presented no certificate")
+				}
+				if !bytes.Equal(raw[0], leafDER) {
+					return fmt.Errorf("presented certificate does not match pinned %s", certPath)
+				}
+				return nil
+			},
+		},
+	}}
+	return client, certPath, nil
 }
 
-func NewChatProxy(backendURL string) *ChatProxy {
-	client := &http.Client{}
-	parsedURL, parseErr := url.Parse(backendURL)
-	if parseErr == nil && strings.EqualFold(parsedURL.Scheme, "https") {
-		host := parsedURL.Hostname()
-		ip := net.ParseIP(host)
-		isLoopback := strings.EqualFold(host, "localhost") || (ip != nil && ip.IsLoopback())
-		if isLoopback {
-			if pool := loopbackCertPool(); pool != nil {
-				client.Transport = &http.Transport{
-					TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12},
-				}
-			}
-		}
+type ChatProxy struct {
+	BackendURL string
+	Client     *http.Client
+	// CertPath is the pinned certificate used for HTTPS backends (empty for
+	// plain HTTP). Set by NewChatProxy for startup logging/debugging.
+	CertPath string
+}
+
+// NewChatProxy returns a proxy for backendURL, or an error describing why the
+// upstream cannot be trusted (e.g. HTTPS with no pinned certificate). Callers
+// should fail fast on that error rather than serve 503s per request.
+func NewChatProxy(backendURL string) (*ChatProxy, error) {
+	client, certPath, err := newBackendClient(backendURL)
+	if err != nil {
+		return nil, err
 	}
 	return &ChatProxy{
 		BackendURL: strings.TrimRight(backendURL, "/"),
 		Client:     client,
-	}
+		CertPath:   certPath,
+	}, nil
 }
 
 func (p *ChatProxy) HandleChatCompletions(w http.ResponseWriter, r *http.Request) {
@@ -142,7 +199,15 @@ func (p *ChatProxy) forward(w http.ResponseWriter, r *http.Request, path string)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		http.Error(w, "Backend unreachable", http.StatusServiceUnavailable)
+		log.Printf("ghostlink control-plane: upstream %s %s failed: %v", r.Method, path, err)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"error": map[string]any{
+				"message": "backend unreachable: " + err.Error(),
+				"type":    "upstream_error",
+			},
+		})
 		return
 	}
 	defer resp.Body.Close()
