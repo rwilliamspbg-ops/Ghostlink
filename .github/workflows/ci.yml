@@ -97,6 +97,42 @@ jobs:
       - run: npm test
       - run: npx eslint .
 
+  launcher-preflight:
+    name: Launcher preflight
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+      - run: python3 -m pip install --quiet pytest
+      - run: python3 -m pytest tests/test_launch_preflight.py -q
+
+  gui-lockfiles:
+    name: GUI lockfiles (npm + pnpm)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ghostlink_gui_modern
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 20
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+      - name: Install from npm lockfile
+        run: npm ci --legacy-peer-deps --ignore-scripts
+      - name: Install from pnpm lockfile
+        run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Both locks must pin the patched es-toolkit
+        run: |
+          npm ls es-toolkit --all | grep -q 'es-toolkit@1.53.1'
+          pnpm why es-toolkit | grep -q 'es-toolkit@1.53.1'
+          grep -q 'es-toolkit' package.json
+          grep -q 'es-toolkit' pnpm-workspace.yaml
+
   sdk:
     name: SDK (JS + Python)
     runs-on: ubuntu-latest
