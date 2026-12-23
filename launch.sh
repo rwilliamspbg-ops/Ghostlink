@@ -1136,6 +1136,40 @@ download_prebuilt_llama() {
     echo "$dest/llama-server"
 }
 
+# Pure preflight decision logic, separated from /proc discovery so it can be
+# unit-tested. Args: model_file model_bytes avail_kb cg_max_kb hermes force.
+memory_preflight_calc() {
+    local model_file=$1 model_bytes=$2 avail_kb=$3 cg_max_kb=$4 hermes=$5
+    local force=${6:-${GHOSTLINK_FORCE_LARGE_MODEL:-0}}
+    local headroom_kb=$(( 1024 * 1024 )) need_kb=$(( model_bytes / 1024 + 1024 * 1024 )) limit_kb=$avail_kb
+
+    if [ "$hermes" = "1" ]; then
+        headroom_kb=$(( headroom_kb + 2 * 1024 * 1024 ))
+    fi
+    if [ -n "$cg_max_kb" ] && [ "$cg_max_kb" -gt 0 ] && [ "$cg_max_kb" -lt "$limit_kb" ]; then
+        limit_kb=$cg_max_kb
+    fi
+    if [ "$force" = "1" ]; then
+        return 0
+    fi
+    if [ $(( limit_kb - headroom_kb )) -lt "$need_kb" ]; then
+        local model_gb avail_gb need_gb headroom_gb
+        model_gb=$(awk -v b="$model_bytes" 'BEGIN{printf "%.1f", b/1073741824}')
+        avail_gb=$(awk -v k="$limit_kb" 'BEGIN{printf "%.1f", k/1048576}')
+        need_gb=$(awk -v k="$need_kb" 'BEGIN{printf "%.1f", k/1048576}')
+        headroom_gb=$(awk -v k="$headroom_kb" 'BEGIN{printf "%.1f", k/1048576}')
+        echo -e "  ${RED}✗${NC} Not enough memory to load ${BOLD}$(basename "$model_file")${NC} (${model_gb} GB)." >&2
+        echo -e "  ${DIM}Need ~${need_gb} GB (model + 1 GB runtime) plus ${headroom_gb} GB headroom; only ${avail_gb} GB available.${NC}" >&2
+        if [ "$hermes" = "1" ]; then
+            echo -e "  ${YELLOW}The Hermes desktop app is running on this machine; it shares RAM with this model server.${NC}" >&2
+        fi
+        echo -e "  ${DIM}Close the Hermes desktop (or pick a smaller GGUF) and re-run.${NC}" >&2
+        echo -e "  ${DIM}Override only if you know the model will not be fully resident: GHOSTLINK_FORCE_LARGE_MODEL=1 ./launch.sh${NC}" >&2
+        return 1
+    fi
+    return 0
+}
+
 # Memory preflight for large models. A multi-GB model next to a desktop app on
 # a 15 GB box gets OOM-killed: the kernel SIGKILLs llama-server and systemd
 # then kills the whole app scope, taking the desktop down as collateral
@@ -1143,8 +1177,7 @@ download_prebuilt_llama() {
 # Abort here with the arithmetic instead of discovering it in the kernel log.
 memory_preflight() {
     local model_file=$1 model_bytes=$2
-    local avail_kb need_kb headroom_kb limit_kb cg_path cg_max_kb=""
-    local hermes=0 model_gb avail_gb need_gb headroom_gb
+    local avail_kb cg_path cg_max_kb="" hermes=0
 
     avail_kb=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo 2>/dev/null)
     [ -n "${avail_kb:-}" ] || avail_kb=0
@@ -1163,39 +1196,7 @@ memory_preflight() {
         hermes=1
     fi
 
-    # 1 GiB for server/context/KV overhead; 2 GiB extra when the Hermes
-    # desktop is running (shares RAM and, when launched from its terminal,
-    # the same systemd scope as the model server).
-    need_kb=$(( model_bytes / 1024 + 1024 * 1024 ))
-    headroom_kb=$(( 1024 * 1024 ))
-    if [ "$hermes" = "1" ]; then
-        headroom_kb=$(( headroom_kb + 2 * 1024 * 1024 ))
-    fi
-
-    limit_kb=$avail_kb
-    if [ -n "$cg_max_kb" ] && [ "$cg_max_kb" -lt "$limit_kb" ]; then
-        limit_kb=$cg_max_kb
-    fi
-
-    if [ "${GHOSTLINK_FORCE_LARGE_MODEL:-0}" = "1" ]; then
-        return 0
-    fi
-
-    if [ $(( limit_kb - headroom_kb )) -lt "$need_kb" ]; then
-        model_gb=$(awk -v b="$model_bytes" 'BEGIN{printf "%.1f", b/1073741824}')
-        avail_gb=$(awk -v k="$limit_kb" 'BEGIN{printf "%.1f", k/1048576}')
-        need_gb=$(awk -v k="$need_kb" 'BEGIN{printf "%.1f", k/1048576}')
-        headroom_gb=$(awk -v k="$headroom_kb" 'BEGIN{printf "%.1f", k/1048576}')
-        echo -e "  ${RED}✗${NC} Not enough memory to load ${BOLD}$(basename "$model_file")${NC} (${model_gb} GB)." >&2
-        echo -e "  ${DIM}Need ~${need_gb} GB (model + 1 GB runtime) plus ${headroom_gb} GB headroom; only ${avail_gb} GB available.${NC}" >&2
-        if [ "$hermes" = "1" ]; then
-            echo -e "  ${YELLOW}The Hermes desktop app is running on this machine; it shares RAM with this model server.${NC}" >&2
-        fi
-        echo -e "  ${DIM}Close the Hermes desktop (or pick a smaller GGUF) and re-run.${NC}" >&2
-        echo -e "  ${DIM}Override only if you know the model will not be fully resident: GHOSTLINK_FORCE_LARGE_MODEL=1 ./launch.sh${NC}" >&2
-        return 1
-    fi
-    return 0
+    memory_preflight_calc "$model_file" "$model_bytes" "$avail_kb" "$cg_max_kb" "$hermes"
 }
 
 # Animated service startup
@@ -1981,8 +1982,6 @@ cleanup() {
     exit "$status"
 }
 
-trap cleanup EXIT INT TERM
-
 # Main cinematic sequence
 main() {
     # Detect Git Bash / MSYS (not WSL) and redirect to launch.bat
@@ -2038,4 +2037,7 @@ main() {
     wait
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    trap cleanup EXIT INT TERM
+    main "$@"
+fi
