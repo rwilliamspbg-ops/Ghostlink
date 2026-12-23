@@ -13,6 +13,7 @@ test:
 	cargo test --release -p ghost-link -p ghostlink-core
 	cd ghostlink_gui_modern && npm test
 	cd control-plane && go test ./...
+	python3 -m pytest tests/test_launch_preflight.py -q
 
 # ─── Docker ───
 docker-up:
