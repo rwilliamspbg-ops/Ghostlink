@@ -68,18 +68,44 @@ jobs:
         working-directory: ghostlink_gui_modern
         run: npx playwright install --with-deps chromium
 
+      - name: Resolve llama.cpp commit
+        id: llama-resolve
+        run: |
+          set -euo pipefail
+          sha="$(git ls-remote https://github.com/ggml-org/llama.cpp.git refs/heads/master | cut -f1)"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "llama.cpp master: $sha"
+
+      - name: Restore llama.cpp build
+        id: llama-restore
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/llama-build
+          key: llama-build-${{ runner.os }}-${{ steps.llama-resolve.outputs.sha }}-release-v1
+
       - name: Build llama-server
         run: |
           set -euo pipefail
-          git clone --depth 1 https://github.com/ggml-org/llama.cpp.git /tmp/llama.cpp
-          cmake -S /tmp/llama.cpp -B /tmp/llama-build \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DLLAMA_BUILD_TESTS=OFF \
-            -DLLAMA_BUILD_EXAMPLES=OFF
-          cmake --build /tmp/llama-build -j "$(nproc)" --target llama-server
+          if [ "${{ steps.llama-restore.outputs.cache-hit }}" = "true" ]; then
+            echo "Using cached llama.cpp build"
+          else
+            git clone --depth 1 https://github.com/ggml-org/llama.cpp.git /tmp/llama.cpp
+            cmake -S /tmp/llama.cpp -B /tmp/llama-build \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DLLAMA_BUILD_TESTS=OFF \
+              -DLLAMA_BUILD_EXAMPLES=OFF
+            cmake --build /tmp/llama-build -j "$(nproc)" --target llama-server
+          fi
           echo "LLAMA_SERVER_BIN=/tmp/llama-build/bin/llama-server" >> "$GITHUB_ENV"
           echo "LLAMA_SERVER_LIBDIR=/tmp/llama-build/bin:/tmp/llama-build/lib" >> "$GITHUB_ENV"
           /tmp/llama-build/bin/llama-server --version
+
+      - name: Save llama.cpp build
+        if: steps.llama-restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: /tmp/llama-build
+          key: llama-build-${{ runner.os }}-${{ steps.llama-resolve.outputs.sha }}-release-v1
 
       - name: Provision test model
         run: |
