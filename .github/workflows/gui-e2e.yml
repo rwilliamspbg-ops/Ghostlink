@@ -32,6 +32,11 @@ concurrency:
 permissions:
   contents: read
 
+# Pinned llama.cpp commit (E2E-validated). Bump deliberately: each new ref is
+# one cold build, then the cache hits. Do not track master.
+env:
+  LLAMA_REF: 70138320ccbce7c21f6a59cb34c2d01f786dbbbe
+
 jobs:
   gui-e2e:
     name: GUI E2E (Playwright)
@@ -68,20 +73,12 @@ jobs:
         working-directory: ghostlink_gui_modern
         run: npx playwright install --with-deps chromium
 
-      - name: Resolve llama.cpp commit
-        id: llama-resolve
-        run: |
-          set -euo pipefail
-          sha="$(git ls-remote https://github.com/ggml-org/llama.cpp.git refs/heads/master | cut -f1)"
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
-          echo "llama.cpp master: $sha"
-
       - name: Restore llama.cpp build
         id: llama-restore
         uses: actions/cache/restore@v4
         with:
           path: /tmp/llama-build
-          key: llama-build-${{ runner.os }}-${{ steps.llama-resolve.outputs.sha }}-release-v1
+          key: llama-build-${{ runner.os }}-${{ env.LLAMA_REF }}-release-v1
 
       - name: Build llama-server
         run: |
@@ -89,7 +86,9 @@ jobs:
           if [ "${{ steps.llama-restore.outputs.cache-hit }}" = "true" ]; then
             echo "Using cached llama.cpp build"
           else
-            git clone --depth 1 https://github.com/ggml-org/llama.cpp.git /tmp/llama.cpp
+            curl -fL "https://github.com/ggml-org/llama.cpp/archive/${LLAMA_REF}.tar.gz" -o /tmp/llama.cpp.tar.gz
+            mkdir -p /tmp/llama.cpp
+            tar -xzf /tmp/llama.cpp.tar.gz -C /tmp/llama.cpp --strip-components=1
             cmake -S /tmp/llama.cpp -B /tmp/llama-build \
               -DCMAKE_BUILD_TYPE=Release \
               -DLLAMA_BUILD_TESTS=OFF \
@@ -105,7 +104,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: /tmp/llama-build
-          key: llama-build-${{ runner.os }}-${{ steps.llama-resolve.outputs.sha }}-release-v1
+          key: llama-build-${{ runner.os }}-${{ env.LLAMA_REF }}-release-v1
 
       - name: Provision test model
         run: |
