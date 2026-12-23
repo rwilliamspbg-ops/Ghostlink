@@ -24,6 +24,11 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 GUI_DIR="$(cd -- "$SCRIPT_DIR/.." && pwd)"
 REPO_ROOT="$(cd -- "$GUI_DIR/.." && pwd)"
 
+# llama-server location/libs; defaults match the checked-in dev layout. CI
+# builds llama.cpp and points these at the build output instead.
+LLAMA_SERVER_BIN="${LLAMA_SERVER_BIN:-$REPO_ROOT/bin/llama-server}"
+LLAMA_SERVER_LIBDIR="${LLAMA_SERVER_LIBDIR:-$REPO_ROOT/bin}"
+
 MODELS_DIR="$REPO_ROOT/models"
 TINY_MODEL="$MODELS_DIR/stories15M-q4_0.gguf"
 FALLBACK_MODEL="$MODELS_DIR/gpt-oss-20b-Q4_K_M.gguf"
@@ -132,7 +137,7 @@ command -v curl >/dev/null 2>&1 || die "curl is required"
 command -v openssl >/dev/null 2>&1 || die "openssl is required"
 command -v node >/dev/null 2>&1 || die "node is required"
 [ -f "$REPO_ROOT/settings.json" ] || die "$REPO_ROOT/settings.json not found; cannot build a disposable API settings file"
-[ -x "$REPO_ROOT/bin/llama-server" ] || die "$REPO_ROOT/bin/llama-server not found"
+[ -x "$LLAMA_SERVER_BIN" ] || die "$LLAMA_SERVER_BIN not found"
 
 for port in "$LLAMA_PORT" "$API_PORT" "$GATEWAY_PORT" "$VITE_PORT"; do
   if port_in_use "$port"; then
@@ -281,8 +286,8 @@ fi
 log "starting llama-server on 127.0.0.1:$LLAMA_PORT with $MODEL"
 (
   cd "$TMP_DIR"
-  LD_LIBRARY_PATH="$REPO_ROOT/bin${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-    exec "$REPO_ROOT/bin/llama-server" \
+  LD_LIBRARY_PATH="$LLAMA_SERVER_LIBDIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+    exec "$LLAMA_SERVER_BIN" \
       -m "$MODEL" -c 2048 -t 2 --host 127.0.0.1 --port "$LLAMA_PORT"
 ) >"$TMP_DIR/llama.log" 2>&1 &
 LLAMA_PID=$!

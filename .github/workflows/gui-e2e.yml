@@ -1,0 +1,115 @@
+name: GUI E2E
+
+# Drives the real stack (llama-server -> ghost-link -> control-plane -> Vite)
+# and the Playwright suite, including the first-run key gate.
+
+on:
+  pull_request:
+    paths:
+      - 'ghostlink_gui_modern/**'
+      - 'launch.sh'
+      - 'crates/ghost-link/**'
+      - 'control-plane/**'
+      - 'scripts/e2e-stack.sh'
+      - 'scripts/e2e-settings.json'
+      - '.github/workflows/gui-e2e.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'ghostlink_gui_modern/**'
+      - 'launch.sh'
+      - 'crates/ghost-link/**'
+      - 'control-plane/**'
+      - 'scripts/e2e-stack.sh'
+      - 'scripts/e2e-settings.json'
+      - '.github/workflows/gui-e2e.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: gui-e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  gui-e2e:
+    name: GUI E2E (Playwright)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: ghostlink_gui_modern/package-lock.json
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+
+      - name: Install GUI dependencies
+        working-directory: ghostlink_gui_modern
+        run: npm ci --legacy-peer-deps
+
+      - name: Install Playwright browser
+        working-directory: ghostlink_gui_modern
+        run: npx playwright install --with-deps chromium
+
+      - name: Build llama-server
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/ggml-org/llama.cpp.git /tmp/llama.cpp
+          cmake -S /tmp/llama.cpp -B /tmp/llama-build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_BUILD_EXAMPLES=OFF
+          cmake --build /tmp/llama-build -j "$(nproc)" --target llama-server
+          echo "LLAMA_SERVER_BIN=/tmp/llama-build/bin/llama-server" >> "$GITHUB_ENV"
+          echo "LLAMA_SERVER_LIBDIR=/tmp/llama-build/bin:/tmp/llama-build/lib" >> "$GITHUB_ENV"
+          /tmp/llama-build/bin/llama-server --version
+
+      - name: Provision test model
+        run: |
+          set -euo pipefail
+          mkdir -p models
+          curl -fL --retry 3 -o models/stories15M-q4_0.gguf \
+            https://huggingface.co/ggml-org/models/resolve/main/tinyllamas/stories15M-q4_0.gguf
+
+      - name: Generate disposable settings and TLS
+        run: |
+          set -euo pipefail
+          cp scripts/e2e-settings.json settings.json
+          openssl req -x509 -newkey rsa:2048 -nodes \
+            -keyout tls_key.pem -out tls_cert.pem -days 2 \
+            -subj "/CN=127.0.0.1" \
+            -addext "subjectAltName=IP:127.0.0.1,DNS:localhost"
+
+      - name: Build ghost-link
+        run: cargo build -p ghost-link
+
+      - name: Run E2E stack
+        run: bash ghostlink_gui_modern/scripts/e2e-stack.sh
+
+      - name: Upload Playwright report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gui-e2e-report
+          path: |
+            ghostlink_gui_modern/playwright-report
+            ghostlink_gui_modern/test-results
+          if-no-files-found: ignore
+          retention-days: 7
