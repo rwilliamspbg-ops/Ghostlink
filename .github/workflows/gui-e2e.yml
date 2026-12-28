@@ -75,7 +75,7 @@ jobs:
 
       - name: Restore llama.cpp build
         id: llama-restore
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: /tmp/llama-build
           key: llama-build-${{ runner.os }}-${{ env.LLAMA_REF }}-release-v2
@@ -105,7 +105,7 @@ jobs:
 
       - name: Save llama.cpp build
         if: steps.llama-restore.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: /tmp/llama-build
           key: llama-build-${{ runner.os }}-${{ env.LLAMA_REF }}-release-v2
