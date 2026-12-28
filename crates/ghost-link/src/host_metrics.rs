@@ -153,7 +153,7 @@ impl InferenceMetrics {
         }
         self.latency_ms.push_back(latency_ms);
 
-        let tps = tokens_per_sec.unwrap_or_else(|| {
+        let tps = tokens_per_sec.unwrap_or({
             if latency_ms > 0.0 && tokens > 0 {
                 (tokens as f32) / (latency_ms / 1000.0)
             } else {
