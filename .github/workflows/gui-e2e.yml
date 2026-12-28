@@ -78,7 +78,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: /tmp/llama-build
-          key: llama-build-${{ runner.os }}-${{ env.LLAMA_REF }}-release-v1
+          key: llama-build-${{ runner.os }}-${{ env.LLAMA_REF }}-release-v2
 
       - name: Build llama-server
         run: |
@@ -89,10 +89,14 @@ jobs:
             curl -fL "https://github.com/ggml-org/llama.cpp/archive/${LLAMA_REF}.tar.gz" -o /tmp/llama.cpp.tar.gz
             mkdir -p /tmp/llama.cpp
             tar -xzf /tmp/llama.cpp.tar.gz -C /tmp/llama.cpp --strip-components=1
+            # GGML_NATIVE defaults ON and adds -march=native: the resulting
+            # binary starts on the build host but dies with SIGILL on runners
+            # without that ISA. Keep the cached build portable.
             cmake -S /tmp/llama.cpp -B /tmp/llama-build \
               -DCMAKE_BUILD_TYPE=Release \
               -DLLAMA_BUILD_TESTS=OFF \
-              -DLLAMA_BUILD_EXAMPLES=OFF
+              -DLLAMA_BUILD_EXAMPLES=OFF \
+              -DGGML_NATIVE=OFF
             cmake --build /tmp/llama-build -j "$(nproc)" --target llama-server
           fi
           echo "LLAMA_SERVER_BIN=/tmp/llama-build/bin/llama-server" >> "$GITHUB_ENV"
@@ -104,7 +108,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: /tmp/llama-build
-          key: llama-build-${{ runner.os }}-${{ env.LLAMA_REF }}-release-v1
+          key: llama-build-${{ runner.os }}-${{ env.LLAMA_REF }}-release-v2
 
       - name: Provision test model
         run: |
@@ -121,6 +125,48 @@ jobs:
             -keyout tls_key.pem -out tls_cert.pem -days 2 \
             -subj "/CN=127.0.0.1" \
             -addext "subjectAltName=IP:127.0.0.1,DNS:localhost"
+
+      - name: Verify llama-server serves a completion
+        # The llama-build cache is keyed by OS+LLAMA_REF, not by CPU. A
+        # native-ISA binary restored from it starts but SIGILLs on the first
+        # kernel; fail fast with the log instead of hanging the suite.
+        run: |
+          set -euo pipefail
+          PORT=$(( 18080 + RANDOM % 2000 ))
+          LOG=/tmp/llama-verify.log
+          /tmp/llama-build/bin/llama-server \
+            -m models/stories15M-q4_0.gguf \
+            -c 512 -t 2 --host 127.0.0.1 --port "$PORT" \
+            >"$LOG" 2>&1 &
+          SERVER_PID=$!
+          trap 'kill "$SERVER_PID" 2>/dev/null || true' EXIT
+
+          READY=0
+          for _ in $(seq 1 120); do
+            if curl -sf "http://127.0.0.1:$PORT/health" >/dev/null; then READY=1; break; fi
+            if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+              echo "::error::llama-server exited during startup"
+              cat "$LOG"
+              exit 1
+            fi
+            sleep 1
+          done
+          if [ "$READY" != "1" ]; then
+            echo "::error::llama-server did not become healthy in 120s"
+            cat "$LOG"
+            exit 1
+          fi
+
+          curl -sf -X POST "http://127.0.0.1:$PORT/v1/chat/completions" \
+            -H 'Content-Type: application/json' \
+            -d '{"model":"stories15M-q4_0","messages":[{"role":"user","content":"ping"}],"max_tokens":8,"temperature":0}' \
+            > /tmp/llama-verify-response.json
+          grep -q '"content"' /tmp/llama-verify-response.json || {
+            echo "::error::llama-server returned an unexpected completion response"
+            cat /tmp/llama-verify-response.json
+            exit 1
+          }
+          echo "llama-server smoke test passed"
 
       - name: Build ghost-link
         run: cargo build -p ghost-link
