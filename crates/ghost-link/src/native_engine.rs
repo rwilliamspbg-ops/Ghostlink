@@ -2645,7 +2645,7 @@ fn parse_prompt_timings(parsed: &serde_json::Value) -> PromptTimings {
         .and_then(|v| v.as_f64())
         .filter(|v| *v > 0.0)
         .map(|v| v as f32)
-        .or_else(|| match (prompt_n, prompt_ms) {
+        .or(match (prompt_n, prompt_ms) {
             (Some(n), Some(ms)) if n > 0 && ms > 0.0 => Some(n as f32 / (ms / 1000.0)),
             _ => None,
         });
@@ -2703,7 +2703,7 @@ fn parse_llama_timings(
         .and_then(|t| t.get("predicted_per_second"))
         .and_then(|v| v.as_f64())
         .map(|v| v as f32)
-        .or_else(|| match (predicted_n, predicted_ms) {
+        .or(match (predicted_n, predicted_ms) {
             (Some(n), Some(ms)) if ms > 0.0 && n > 0 => Some(n as f32 / (ms / 1000.0)),
             _ => None,
         });
@@ -2720,7 +2720,7 @@ fn parse_prompt_timings_typed(resp: &LlamaServerResponse) -> PromptTimings {
         .and_then(|t| t.prompt_per_second)
         .filter(|v| *v > 0.0)
         .map(|v| v as f32)
-        .or_else(|| match (prompt_n, prompt_ms) {
+        .or(match (prompt_n, prompt_ms) {
             (Some(n), Some(ms)) if n > 0 && ms > 0.0 => Some(n as f32 / (ms / 1000.0)),
             _ => None,
         });
@@ -2771,7 +2771,7 @@ fn parse_llama_timings_typed(
     let tokens_per_sec = timings
         .and_then(|t| t.predicted_per_second)
         .map(|v| v as f32)
-        .or_else(|| match (predicted_n, predicted_ms) {
+        .or(match (predicted_n, predicted_ms) {
             (Some(n), Some(ms)) if ms > 0.0 && n > 0 => Some(n as f32 / (ms / 1000.0)),
             _ => None,
         });
