@@ -454,6 +454,7 @@ do_start() {
   log "Ghostlink Studio is running."
   log "  GUI / control plane:   http://$HOST:$CP_PORT/"
   log "  OpenAI-compatible API: http://$HOST:$API_PORT/v1/models"
+  log "  API key file:         $BASE_DIR/api_key.txt  (Bearer token; generated on first start)"
   log "  Logs: $LOG_DIR"
   log "Stop with: $0 stop"
 }
