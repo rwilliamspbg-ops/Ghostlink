@@ -23,11 +23,15 @@
     --full with a full bundle, or clone the repo and use launch.bat or
     launch-native.ps1 -- see the README's Quick Start section.
 
-    IMPORTANT -- what is actually published today: release assets for v3.0.1
-    are CLI-only. scripts/release_bundle.sh DOES build the control-plane and
-    the GUI, but the release workflow does not attach them, so -Full from a
-    bare one-liner fails with an explanatory error unless you pass a bundle
-    built by scripts/release_bundle.sh (see docs/DEPLOYMENT.md).
+    IMPORTANT -- release asset contract: each release publishes CLI-only assets
+    (ghost-link-windows-latest.exe, SHA256SUMS-windows-latest, sbom.spdx.json)
+    and full-stack assets (ghostlink-full-windows-latest.tar.gz plus
+    SHA256SUMS-full-windows-latest). -Full prefers the published full bundle,
+    verifies the archive against SHA256SUMS-full-windows-latest and every file
+    in the bundle's SHA256SUMS; a missing asset/checksum or a mismatch exits
+    non-zero instead of installing a partial stack. Releases built before this
+    change are CLI-only; pass -BundleDir/-BundleFile or build one with
+    scripts/release_bundle.sh (see docs/DEPLOYMENT.md).
 
     Full bundle sources (first match wins):
       1. -BundleDir DIR      directory produced by
@@ -35,7 +39,8 @@
       2. -BundleFile FILE    .zip/.tar.gz/.tar.xz of such a bundle, or
                             $env:GHOSTLINK_FULL_BUNDLE
       3. -BundleUrl URL      the same, downloaded
-      4. ghostlink-full-windows-latest.zip attached to the GitHub release
+      4. ghostlink-full-windows-latest.tar.gz (+ .tar.xz) and
+         SHA256SUMS-full-windows-latest attached to the GitHub release
 
     This installer does NOT download models or weights and never uses admin.
 
@@ -59,12 +64,13 @@
     $env:GHOSTLINK_INSTALL_DIR, or "$env:LOCALAPPDATA\Ghostlink\bin".
 
 .PARAMETER Full
-    Install the full stack (CLI + control-plane + GUI + launcher). Requires
-    a full bundle; see the full bundle sources above.
+    Install the full stack (CLI + control-plane + GUI + launcher). Prefers the
+    published ghostlink-full-windows-latest.tar.gz (+ SHA256SUMS-full-...); use
+    -BundleDir/-BundleFile/-BundleUrl to supply a bundle instead.
 
 .PARAMETER BundleDir
-    Full bundle directory (contains ghost-link.exe, control-plane.exe,
-    gui\dist, optional SHA256SUMS).
+    Full bundle directory (contains ghost-link, control-plane, gui\dist,
+    SHA256SUMS).
 
 .PARAMETER BundleFile
     Full bundle archive (.zip, .tar.gz or .tar.xz).
@@ -120,6 +126,8 @@ if ($Arch -ne "AMD64") {
 
 $BinAsset  = "ghost-link-windows-latest.exe"
 $SumsAsset = "SHA256SUMS-windows-latest"
+$FullBasename = "ghostlink-full-windows-latest"
+$FullSumsName = "SHA256SUMS-full-windows-latest"
 
 # --- Resolve version -----------------------------------------------------
 if ($Version -eq "latest") {
@@ -136,9 +144,10 @@ if ($Version -eq "latest") {
 }
 Write-Info "Installing Ghostlink $Tag (windows-latest, $Arch)"
 
-$DownloadBase = "$GitHub/releases/download/$Tag"
+$DownloadBase = if ($env:GHOSTLINK_RELEASE_BASE) { $env:GHOSTLINK_RELEASE_BASE } else { "$GitHub/releases/download/$Tag" }
 $BinUrl  = "$DownloadBase/$BinAsset"
 $SumsUrl = "$DownloadBase/$SumsAsset"
+$FullSumsUrl = "$DownloadBase/$FullSumsName"
 
 $TmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("ghostlink-install-" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $TmpDir -Force | Out-Null
@@ -184,7 +193,7 @@ function Resolve-FullBundle {
         Expand-BundleArchive -Path $archive -Destination $tmp
     } elseif ($Url) {
         Write-Info "Downloading full bundle $Url..."
-        $local = Join-Path $tmp "bundle.zip"
+        $local = Join-Path $tmp "bundle.download"
         try {
             Invoke-WebRequest -UseBasicParsing -Uri $Url -OutFile $local
         } catch {
@@ -192,19 +201,23 @@ function Resolve-FullBundle {
         }
         Expand-BundleArchive -Path $local -Destination $tmp
     } else {
-        # Try a full-stack asset attached to the release.
-        $zipUrl = "$DownloadBase/ghostlink-full-windows-latest.zip"
-        $tarGzUrl = "$DownloadBase/ghostlink-full-windows-latest.tar.gz"
+        # Prefer the published full-stack tar.gz, then tar.xz, and require the
+        # matching SHA256SUMS-full file before extracting.
+        $tarGzUrl = "$DownloadBase/$FullBasename.tar.gz"
+        $tarXzUrl = "$DownloadBase/$FullBasename.tar.xz"
         $downloaded = $null
-        foreach ($candidate in @($zipUrl, $tarGzUrl)) {
+        foreach ($candidate in @($tarGzUrl, $tarXzUrl)) {
+            $ext = "tar.gz"
+            if ($candidate -like "*.tar.xz") { $ext = "tar.xz" }
             try {
-                Invoke-WebRequest -UseBasicParsing -Uri $candidate -OutFile (Join-Path $tmp "download") -ErrorAction Stop
-                $downloaded = Join-Path $tmp "download"
+                $local = Join-Path $tmp ("$FullBasename.$ext")
+                Invoke-WebRequest -UseBasicParsing -Uri $candidate -OutFile $local -ErrorAction Stop
+                $downloaded = $local
                 break
             } catch { }
         }
         if (-not $downloaded) {
-            Fail "this release does not publish a full-stack bundle (ghostlink-full-windows-latest.zip/.tar.gz).
+            Fail "this release does not publish a full-stack bundle ($FullBasename.tar.gz/.tar.xz).
 Published release assets are CLI-only: $BinAsset, $SumsAsset and sbom.spdx.json.
 Build a full bundle with:
   bash scripts/release_bundle.sh ./artifacts/release unsigned
@@ -212,12 +225,59 @@ then install it with:
   powershell -File install.ps1 -Full -BundleDir .\artifacts\release
 (or pass -BundleFile/-BundleUrl). Full mode needs Rust, Go and Node.js for that build."
         }
+        try {
+            Invoke-WebRequest -UseBasicParsing -Uri $FullSumsUrl -OutFile (Join-Path $tmp "full-sums") -ErrorAction Stop
+        } catch {
+            Fail "the full-stack bundle is published but $FullSumsName is missing from release $Tag -- refusing to install an unverified bundle"
+        }
+        Verify-ExternalSums -SumsPath (Join-Path $tmp "full-sums") -Archive $downloaded
         Expand-BundleArchive -Path $downloaded -Destination $tmp
     }
 
     $root = Get-BundleRoot -Root $tmp
     if (-not $root) { Fail "full bundle archive does not contain ghost-link/control-plane and gui\dist" }
+    if (-not (Test-Path -LiteralPath (Join-Path $root "gui/dist/index.html"))) {
+        Fail "full bundle is missing gui/dist/index.html under $root"
+    }
     return $root
+}
+
+function Verify-ExternalSums {
+    param([string]$SumsPath, [string]$Archive)
+    $name = Split-Path -Leaf $Archive
+    $expected = $null
+    foreach ($line in Get-Content -LiteralPath $SumsPath) {
+        if ($line -match '^([0-9a-fA-F]{64})\s+\*?\.?/?(.*)$') {
+            if ($Matches[2] -eq $name) {
+                $expected = $Matches[1].ToLowerInvariant()
+                break
+            }
+        }
+    }
+    if (-not $expected) {
+        Fail "full checksum file $(Split-Path -Leaf $SumsPath) has no entry for $name -- refusing to install an unverified bundle"
+    }
+    $actual = (Get-FileHash -LiteralPath $Archive -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actual -ne $expected) {
+        Fail "full bundle checksum mismatch for ${name}: expected $expected, got $actual -- refusing to install"
+    }
+    Write-Info "Full bundle checksum verified against $(Split-Path -Leaf $SumsPath) (sha256:$actual)"
+}
+
+function Test-BundleRequiredSums {
+    param([string]$SumsPath, [string]$Root)
+    $required = @('ghost-link', 'control-plane', 'gui/dist/index.html')
+    foreach ($req in $required) {
+        $found = $false
+        foreach ($line in Get-Content -LiteralPath $SumsPath) {
+            if ($line -match '^([0-9a-fA-F]{64})\s+\*?\.?/?(.*)$') {
+                if ($Matches[2] -eq $req) { $found = $true; break }
+            }
+        }
+        if (-not $found) {
+            Fail "SHA256SUMS does not cover required full-stack asset '$req' -- refusing to install"
+        }
+    }
 }
 
 function Expand-BundleArchive {
@@ -225,20 +285,29 @@ function Expand-BundleArchive {
     New-Item -ItemType Directory -Path $Destination -Force | Out-Null
     if ($Path -like "*.zip") {
         Expand-Archive -LiteralPath $Path -DestinationPath $Destination
-    } elseif ($Path -like "*.tar.gz" -or $Path -like "*.tgz") {
-        tar -xzf $Path -C $Destination
-    } elseif ($Path -like "*.tar.xz") {
-        tar -xJf $Path -C $Destination
-    } else {
-        Fail "unsupported bundle archive '$Path' (use .zip, .tar.gz or .tar.xz)"
+        return
     }
+    if ($Path -like "*.tar.gz" -or $Path -like "*.tgz") {
+        tar -xzf $Path -C $Destination
+        return
+    }
+    if ($Path -like "*.tar.xz") {
+        tar -xJf $Path -C $Destination
+        return
+    }
+    # Unknown extension: sniff gzip/xz/zip so --bundle-url works with either
+    # archive type even when the URL has no informative extension.
+    tar -tzf $Path *> $null
+    if ($LASTEXITCODE -eq 0) { tar -xzf $Path -C $Destination; return }
+    tar -tJf $Path *> $null
+    if ($LASTEXITCODE -eq 0) { tar -xJf $Path -C $Destination; return }
+    Expand-Archive -LiteralPath $Path -DestinationPath $Destination
 }
 
 function Verify-BundleSums {
     param([string]$SumsPath, [string]$Root)
     if (-not (Test-Path -LiteralPath $SumsPath)) {
-        Write-InstallWarning "bundle has no SHA256SUMS -- skipping checksum verification (local/build-produced bundle?)"
-        return
+        Fail "full bundle is missing SHA256SUMS under $Root -- refusing to install an unverified bundle"
     }
     $count = 0
     foreach ($line in Get-Content -LiteralPath $SumsPath) {
@@ -254,6 +323,7 @@ function Verify-BundleSums {
         $count++
     }
     if ($count -eq 0) { Fail "SHA256SUMS in the bundle is empty -- refusing to install an unverified bundle" }
+    Test-BundleRequiredSums -SumsPath $SumsPath -Root $Root
     Write-Info "Verified $count files against SHA256SUMS"
 }
 
@@ -411,15 +481,10 @@ switch ($Command.ToLowerInvariant()) {
 function Install-Full {
     $root = Resolve-FullBundle -Dir $BundleDir -File $BundleFile -Url $BundleUrl
 
-    if (Test-Path -LiteralPath (Join-Path $root "SHA256SUMS")) {
-        Verify-BundleSums -SumsPath (Join-Path $root "SHA256SUMS") -Root $root
-    } else {
-        Write-InstallWarning "bundle has no SHA256SUMS -- skipping checksum verification (local/build-produced bundle?)"
+    if (-not (Test-Path -LiteralPath (Join-Path $root "gui/dist/index.html"))) {
+        Fail "full bundle is missing gui/dist/index.html under $root"
     }
-
-    if (-not (Test-Path -LiteralPath (Join-Path $root "gui\dist\index.html"))) {
-        Fail "full bundle is missing gui\dist\index.html under $root"
-    }
+    Verify-BundleSums -SumsPath (Join-Path $root "SHA256SUMS") -Root $root
 
     if (-not (Test-Path -LiteralPath $InstallDir)) {
         New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
@@ -448,7 +513,7 @@ function Install-Full {
     $launcher = Join-Path $InstallDir "ghostlink-studio.ps1"
     Write-StudioLauncher -Destination $launcher
     Write-Info ""
-    Write-Info "Full stack installed to $InstallDir:"
+    Write-Info "Full stack installed to ${InstallDir}:"
     Write-Info "  CLI + API server : $(Join-Path $InstallDir 'ghost-link.exe')"
     Write-Info "  Control plane    : $(Join-Path $InstallDir 'control-plane.exe')"
     Write-Info "  GUI              : $(Join-Path $InstallDir 'gui\dist')"
@@ -545,10 +610,11 @@ Write-Host "  & `"$Dest`" serve 127.0.0.1 8003    # start the OpenAI-compatible 
 Write-Host ""
 Write-Host "This installs the ghost-link.exe binary only (CLI + OpenAI-compatible"
 Write-Host "API server) -- it does not include the Go control-plane gateway or the"
-Write-Host "React GUI, which aren't published as standalone release assets. For the"
-Write-Host "full stack, use a full bundle with:"
+Write-Host "React GUI. For the full stack, use the published full bundle with:"
+Write-Host "  powershell -File install.ps1 -Full"
+Write-Host "or point it at a bundle you built or received:"
 Write-Host "  powershell -File install.ps1 -Full -BundleDir <dir>"
-Write-Host "or build one with:"
+Write-Host "Build one with (Rust, Go and Node.js required):"
 Write-Host "  bash scripts/release_bundle.sh ./artifacts/release unsigned"
 Write-Host "For the full browser GUI, clone the repo and run 'launch.bat' or 'docker compose"
 Write-Host "up': $GitHub#quick-start"
