@@ -1,0 +1,321 @@
+name: Realistic Performance (8 KB/token)
+
+# Dedicated workflow so the historical 64-byte/token production gate in
+# production-gate.yml stays untouched and still calibrated to the old payload.
+#
+#   PR:      fast smoke matrix (2 cells, 1 run, warmup 1) + unit tests
+#   main/nightly / manual: full matrix (4096/8192 tokens x 8/16/32 micro-batches,
+#           5 runs/cell, warmup 1, release) with report-only drift against
+#           docs/PERF_BASELINE_REALISTIC.json (this sandbox's CPU/loopback
+#           baseline, not a CI-calibrated gate)
+#   manual:  baseline refresh (uploads a candidate JSON for review/commit) and a
+#           best-effort perf profile run
+#
+# The matrix is a synthetic activation-sized payload (hidden_dim=4096,
+# dtype_bytes=2 -> 8192 bytes/token) on CPU/loopback. It is not LLM token/s and
+# not a network measurement. See docs/PERF_HARDENING.md.
+
+on:
+  workflow_dispatch:
+    inputs:
+      preset:
+        description: "Matrix preset"
+        type: choice
+        options: [smoke, realistic, profile, refresh]
+        default: smoke
+      runs:
+        description: "Runs per cell (empty = preset default: 1 smoke / 5 realistic)"
+        type: string
+        default: ""
+  pull_request:
+    branches: [main]
+    paths:
+      - 'scripts/flow_perf_snapshot.py'
+      - 'scripts/inference_bench.py'
+      - 'scripts/tune_flow_profile.py'
+      - 'scripts/check_perf_drift.py'
+      - 'scripts/profile_flow.py'
+      - 'benchmarks/api-benchmark.sh'
+      - 'Makefile'
+      - 'tests/test_perf_measurement.py'
+      - 'docs/FLOW_PERF_TUNING_REALISTIC.json'
+      - 'docs/FLOW_PERF_TUNING.json'
+      - 'docs/PERF_BASELINE_REALISTIC.json'
+      - 'crates/ghost-link/Cargo.toml'
+      - 'crates/ghost-link/src/**'
+      - 'crates/ghostlink-core/src/**'
+      - '.github/workflows/perf-realistic.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'scripts/flow_perf_snapshot.py'
+      - 'scripts/inference_bench.py'
+      - 'scripts/tune_flow_profile.py'
+      - 'scripts/check_perf_drift.py'
+      - 'scripts/profile_flow.py'
+      - 'benchmarks/api-benchmark.sh'
+      - 'Makefile'
+      - 'tests/test_perf_measurement.py'
+      - 'docs/FLOW_PERF_TUNING_REALISTIC.json'
+      - 'docs/FLOW_PERF_TUNING.json'
+      - 'docs/PERF_BASELINE_REALISTIC.json'
+      - 'crates/ghost-link/Cargo.toml'
+      - 'crates/ghost-link/src/**'
+      - 'crates/ghostlink-core/src/**'
+      - '.github/workflows/perf-realistic.yml'
+  schedule:
+    # Nightly fuller job (04:17 UTC) even without a code change.
+    - cron: "17 4 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: perf-realistic-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  unit-tests:
+    name: Perf harness unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Unit tests (no Rust build, no network)
+        run: python3 -m unittest tests.test_perf_measurement -v
+
+  pr-smoke:
+    name: PR smoke (reduced matrix)
+    if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.preset == 'smoke')
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release (flow binary)
+        run: cargo build --release -p ghost-link
+      - name: Reduced matrix (4096 tokens, micro-batches 8/16, 1 run, warmup 1)
+        env:
+          GHOSTLINK_TCP_AUTH_TOKEN: ci-perf-token
+          GHOSTLINK_FLOW_ENABLE_REBALANCE: "0"
+        run: |
+          set -euo pipefail
+          python3 scripts/flow_perf_snapshot.py \
+            --matrix smoke \
+            --warmup-runs 1 \
+            --release \
+            --output-dir tmp/perf-smoke
+      - name: Validate smoke matrix shape
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          matrix = json.load(open("tmp/perf-smoke/matrix.json", encoding="utf-8"))
+          cfg = matrix["config"]
+          assert cfg["hidden_dim"] == 4096, cfg
+          assert cfg["dtype_bytes"] == 2, cfg
+          assert cfg["bytes_per_token"] == 8192, cfg
+          assert cfg["modes"] == ["tcp"], cfg
+          assert len(matrix["cells"]) == 2, len(matrix["cells"])
+          for cell in matrix["cells"]:
+              assert cell["mode"] == "tcp"
+              assert cell["runs"] == 1
+              assert cell["summary"]["runs"] == 1
+              assert cell["summary"]["bytes_per_token"] == 8192
+              assert cell["summary"]["error_rate"] == 0.0
+          print("smoke matrix OK: 2 cells, 8192 bytes/token, tcp only")
+          PY
+      - name: Upload smoke matrix
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-smoke-matrix
+          path: tmp/perf-smoke/
+          retention-days: 14
+
+  full:
+    name: Full realistic matrix (5 runs/cell)
+    if: github.event_name == 'push' ||
+      github.event_name == 'schedule' ||
+      (github.event_name == 'workflow_dispatch' && inputs.preset == 'realistic')
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release (flow binary)
+        run: cargo build --release -p ghost-link
+      - name: Realistic matrix (4096/8192 tokens x 8/16/32 micro-batches, 5 runs)
+        env:
+          GHOSTLINK_TCP_AUTH_TOKEN: ci-perf-token
+          GHOSTLINK_FLOW_ENABLE_REBALANCE: "0"
+        run: |
+          set -euo pipefail
+          python3 scripts/flow_perf_snapshot.py \
+            --matrix realistic \
+            --runs ${{ inputs.runs || '5' }} \
+            --warmup-runs 1 \
+            --release \
+            --output-dir tmp/perf-realistic
+      - name: Validate realistic matrix shape
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          matrix = json.load(open("tmp/perf-realistic/matrix.json", encoding="utf-8"))
+          cfg = matrix["config"]
+          assert cfg["hidden_dim"] == 4096, cfg
+          assert cfg["dtype_bytes"] == 2, cfg
+          assert cfg["bytes_per_token"] == 8192, cfg
+          assert cfg["modes"] == ["tcp"], cfg
+          assert cfg["runs"] == 5, cfg
+          assert len(matrix["cells"]) == 6, len(matrix["cells"])
+          for cell in matrix["cells"]:
+              assert cell["mode"] == "tcp"
+              assert cell["runs"] == 5
+              assert cell["summary"]["runs"] == 5
+              assert cell["summary"]["bytes_per_token"] == 8192
+              assert cell["summary"]["error_rate"] == 0.0, cell["summary"]["error_rate"]
+              assert cell["summary"]["throughput_avg"] > 0
+          print("realistic matrix OK: 6 cells, 8192 bytes/token, 5 runs each")
+          PY
+      - name: Validate realistic tuning artifact
+        run: |
+          set -euo pipefail
+          python3 scripts/validate_flow_tuning_artifact.py \
+            --file docs/FLOW_PERF_TUNING_REALISTIC.json
+          python3 - <<'PY'
+          import json
+          artifact = json.load(open("docs/FLOW_PERF_TUNING_REALISTIC.json", encoding="utf-8"))
+          assert artifact["hidden_dim"] == 4096, artifact.get("hidden_dim")
+          assert artifact["dtype_bytes"] == 2, artifact.get("dtype_bytes")
+          assert artifact["bytes_per_token"] == 8192, artifact.get("bytes_per_token")
+          assert artifact["exec_tokens"] == 4096, artifact.get("exec_tokens")
+          print("realistic tuning artifact OK: 4096/2 = 8192 bytes/token")
+          PY
+      - name: Perf drift vs realistic baseline (report-only)
+        run: |
+          set -euo pipefail
+          python3 scripts/check_perf_drift.py \
+            --baseline docs/PERF_BASELINE_REALISTIC.json \
+            --current tmp/perf-realistic/matrix.json \
+            --report-only
+      - name: Job summary
+        if: always()
+        run: |
+          set -euo pipefail
+          {
+            echo "## Realistic flow matrix (8 KB/token synthetic, CPU/loopback)"
+            echo
+            if [ -f tmp/perf-realistic/matrix.md ]; then
+              cat tmp/perf-realistic/matrix.md
+            else
+              echo "_matrix.md not produced_"
+            fi
+            echo
+            echo "Hardware/run metadata is in \`matrix.json\` (\`hardware\` and \`config\`)."
+            echo "This is not LLM token/s and not a network measurement."
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload realistic matrix
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-realistic-matrix
+          path: |
+            tmp/perf-realistic/
+            docs/FLOW_PERF_TUNING_REALISTIC.json
+          retention-days: 30
+
+  refresh-baseline:
+    name: Refresh realistic baseline (manual)
+    if: github.event_name == 'workflow_dispatch' && inputs.preset == 'refresh'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release (flow binary)
+        run: cargo build --release -p ghost-link
+      - name: Run matrix and write candidate baseline
+        env:
+          GHOSTLINK_TCP_AUTH_TOKEN: ci-perf-token
+          GHOSTLINK_FLOW_ENABLE_REBALANCE: "0"
+        run: |
+          set -euo pipefail
+          python3 scripts/flow_perf_snapshot.py \
+            --matrix realistic --runs ${{ inputs.runs || '5' }} --warmup-runs 1 --release \
+            --output-dir tmp/perf-refresh
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          matrix = json.load(open("tmp/perf-refresh/matrix.json", encoding="utf-8"))
+          baseline = {
+              "schema_version": 2,
+              "description": (
+                  "Realistic 8 KB/token flow baseline generated by "
+                  "perf-realistic.yml (refresh-baseline). Report-only until a "
+                  "maintainer reviews and commits it; not CI-calibrated."
+              ),
+              "profile": "flow_exec4096_8192_mb8_16_32_realistic",
+              "hardware": matrix["hardware"],
+              "config": matrix["config"],
+              "generated_at": matrix["generated_at"],
+              "source": "tmp/perf-refresh/matrix.json",
+              "enforce_in_ci": False,
+              "drift_policy": {
+                  "max_throughput_drop_ratio": 0.30,
+                  "max_p95_rise_ratio": 0.60,
+              },
+              "cells": matrix["cells"],
+          }
+          Path("docs/PERF_BASELINE_REALISTIC.json").write_text(
+              json.dumps(baseline, indent=2) + "\n", encoding="utf-8"
+          )
+          print("wrote docs/PERF_BASELINE_REALISTIC.json (candidate; not committed by CI)")
+          PY
+      - name: Upload candidate baseline
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-baseline-candidate
+          path: docs/PERF_BASELINE_REALISTIC.json
+          retention-days: 30
+
+  profile:
+    name: Profile flow loop (manual, best-effort)
+    if: github.event_name == 'workflow_dispatch' && inputs.preset == 'profile'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Profile (perf if permitted, otherwise clear failure)
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          python3 scripts/profile_flow.py \
+            --runs 50 --warmup 3 \
+            --exec-tokens 4096 --micro-batch 8 \
+            --hidden-dim 4096 --dtype-bytes 2 \
+            --output-dir tmp/profile_flow
+      - name: Upload profile
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: flow-profile
+          path: tmp/profile_flow/
+          if-no-files-found: ignore
+          retention-days: 14

@@ -11,7 +11,7 @@ import subprocess
 from pathlib import Path
 
 
-def run_snapshot(
+def build_snapshot_command(
     mode: str,
     output_dir: Path,
     runs: int,
@@ -21,12 +21,10 @@ def run_snapshot(
     tcp_max_inflight: int | None,
     release: bool,
     enable_rebalance_feedback: bool,
-) -> dict:
-    env = os.environ.copy()
-    env["GHOSTLINK_FLOW_ENABLE_REBALANCE"] = "1" if enable_rebalance_feedback else "0"
-    if tcp_max_inflight is not None:
-        env["GHOSTLINK_TCP_MAX_INFLIGHT"] = str(tcp_max_inflight)
-
+    hidden_dim: int | None = None,
+    dtype_bytes: int = 2,
+    clients: int = 1,
+) -> list[str]:
     cmd = [
         "python3",
         "scripts/flow_perf_snapshot.py",
@@ -42,9 +40,49 @@ def run_snapshot(
         str(micro_batch),
         "--output-dir",
         str(output_dir),
+        "--clients",
+        str(clients),
     ]
+    if hidden_dim is not None:
+        cmd.extend(["--hidden-dim", str(hidden_dim), "--dtype-bytes", str(dtype_bytes)])
     if release:
         cmd.append("--release")
+    return cmd
+
+
+def run_snapshot(
+    mode: str,
+    output_dir: Path,
+    runs: int,
+    warmup_runs: int,
+    exec_tokens: int,
+    micro_batch: int,
+    tcp_max_inflight: int | None,
+    release: bool,
+    enable_rebalance_feedback: bool,
+    hidden_dim: int | None = None,
+    dtype_bytes: int = 2,
+    clients: int = 1,
+) -> dict:
+    env = os.environ.copy()
+    env["GHOSTLINK_FLOW_ENABLE_REBALANCE"] = "1" if enable_rebalance_feedback else "0"
+    if tcp_max_inflight is not None:
+        env["GHOSTLINK_TCP_MAX_INFLIGHT"] = str(tcp_max_inflight)
+
+    cmd = build_snapshot_command(
+        mode=mode,
+        output_dir=output_dir,
+        runs=runs,
+        warmup_runs=warmup_runs,
+        exec_tokens=exec_tokens,
+        micro_batch=micro_batch,
+        tcp_max_inflight=tcp_max_inflight,
+        release=release,
+        enable_rebalance_feedback=enable_rebalance_feedback,
+        hidden_dim=hidden_dim,
+        dtype_bytes=dtype_bytes,
+        clients=clients,
+    )
 
     subprocess.run(cmd, check=True, env=env)
     summary = json.loads((output_dir / "summary.json").read_text(encoding="utf-8"))
@@ -52,11 +90,39 @@ def run_snapshot(
 
 
 def throughput_spread(summary: dict) -> float:
-    p10 = float(summary.get("throughput_p10", 0.0))
-    p90 = float(summary.get("throughput_p90", 0.0))
-    if p10 <= 0.0:
-        return math.inf
+    p10 = float(summary.get("throughput_p10", 0.0) or 0.0)
+    p90 = float(summary.get("throughput_p90", 0.0) or 0.0)
+    if p10 <= 0 or p90 <= 0:
+        return 1.0
     return p90 / p10
+
+
+def annotate_candidate(candidate: dict) -> dict:
+    """Add run-to-run spread and a compact metrics block to a candidate."""
+    annotated = dict(candidate)
+    annotated["spread"] = round(throughput_spread(candidate["summary"]), 4)
+    return annotated
+
+
+def profile_metrics(candidate: dict) -> dict:
+    summary = candidate["summary"]
+    return {
+        "throughput_avg_tok_s": round(float(summary["throughput_avg"]), 3),
+        "p95_avg_ms": round(float(summary["p95_avg"]), 3),
+        "p99_avg_ms": round(float(summary["p99_avg"]), 3),
+        "spread": round(throughput_spread(summary), 4),
+        "wall_avg_ms": round(float(summary["wall_avg"]), 3),
+        "runs": int(summary.get("runs", 0)),
+    }
+
+
+def profile_entry(tcp_candidate: dict, inmem_candidate: dict) -> dict:
+    return {
+        "micro_batch": int(inmem_candidate["micro_batch"]),
+        "tcp_max_inflight": int(tcp_candidate["tcp_max_inflight"]),
+        "tcp": profile_metrics(tcp_candidate),
+        "inmem": profile_metrics(inmem_candidate),
+    }
 
 
 def pick_best_tcp(candidates: list[dict], profile: str) -> dict:
@@ -99,18 +165,14 @@ def pick_best_tcp(candidates: list[dict], profile: str) -> dict:
 
 
 def pick_best_inmem(candidates: list[dict], profile: str) -> dict:
-    by_mb = {int(c["micro_batch"]): c for c in candidates}
-
     if profile == "throughput":
-        # Prefer the throughput-oriented batch size when available.
-        if 8 in by_mb:
-            return by_mb[8]
+        # Highest observed throughput; do not hard-code a legacy batch size.
         return max(candidates, key=lambda c: c["summary"]["throughput_avg"])
 
     if profile == "latency":
-        # Prefer the latency-oriented batch size when available.
-        if 4 in by_mb:
-            return by_mb[4]
+        batch4 = [c for c in candidates if int(c["micro_batch"]) == 4]
+        if batch4:
+            return batch4[0]
         max_tp = max(float(c["summary"]["throughput_avg"]) for c in candidates)
         near_peak = [
             c
@@ -121,9 +183,6 @@ def pick_best_inmem(candidates: list[dict], profile: str) -> dict:
         return min(target, key=lambda c: float(c["summary"]["p95_avg"]))
 
     # balanced
-    if 8 in by_mb:
-        return by_mb[8]
-
     def score(candidate: dict) -> float:
         s = candidate["summary"]
         tp = float(s["throughput_avg"])
@@ -157,7 +216,31 @@ def main() -> int:
     parser.add_argument("--enable-rebalance-feedback", action="store_true")
     parser.add_argument("--tcp-inflight", default="128,256,512,1024")
     parser.add_argument("--inmem-micro-batch", default="4,8,16")
+    parser.add_argument(
+        "--hidden-dim",
+        type=int,
+        default=None,
+        help=(
+            "Simulated per-token hidden width for the sweep (e.g. 4096 for an "
+            "8 KB/token FP16 payload). Omit to keep flow's historical 64-byte "
+            "payload; the artifact records what was actually measured."
+        ),
+    )
+    parser.add_argument("--dtype-bytes", type=int, default=2)
+    parser.add_argument(
+        "--clients",
+        type=int,
+        default=1,
+        help="Concurrent clients per snapshot (closed loop); default 1",
+    )
     args = parser.parse_args()
+
+    if args.clients < 1:
+        parser.error("--clients must be greater than 0")
+    if args.hidden_dim is not None and args.hidden_dim <= 0:
+        parser.error("--hidden-dim must be greater than 0")
+    if args.dtype_bytes <= 0:
+        parser.error("--dtype-bytes must be greater than 0")
 
     tcp_inflight = parse_int_list(args.tcp_inflight)
     inmem_mbs = parse_int_list(args.inmem_micro_batch)
@@ -178,8 +261,11 @@ def main() -> int:
             tcp_max_inflight=inflight,
             release=args.release,
             enable_rebalance_feedback=args.enable_rebalance_feedback,
+            hidden_dim=args.hidden_dim,
+            dtype_bytes=args.dtype_bytes,
+            clients=args.clients,
         )
-        tcp_candidates.append({"tcp_max_inflight": inflight, "summary": summary})
+        tcp_candidates.append(annotate_candidate({"tcp_max_inflight": inflight, "summary": summary}))
 
     inmem_candidates = []
     for micro_batch in inmem_mbs:
@@ -194,8 +280,11 @@ def main() -> int:
             tcp_max_inflight=None,
             release=args.release,
             enable_rebalance_feedback=args.enable_rebalance_feedback,
+            hidden_dim=args.hidden_dim,
+            dtype_bytes=args.dtype_bytes,
+            clients=args.clients,
         )
-        inmem_candidates.append({"micro_batch": micro_batch, "summary": summary})
+        inmem_candidates.append(annotate_candidate({"micro_batch": micro_batch, "summary": summary}))
 
     throughput_tcp = pick_best_tcp(tcp_candidates, "throughput")
     latency_tcp = pick_best_tcp(tcp_candidates, "latency")
@@ -212,19 +301,24 @@ def main() -> int:
         "runs": int(args.runs),
         "warmup_runs": int(args.warmup_runs),
         "rebalance_feedback_enabled": bool(args.enable_rebalance_feedback),
+        "hidden_dim": args.hidden_dim,
+        "dtype_bytes": args.dtype_bytes,
+        "bytes_per_token": (
+            args.hidden_dim * args.dtype_bytes if args.hidden_dim is not None else 64
+        ),
+        "inmem_bytes_per_token": 64,
+        "clients": args.clients,
+        "payload_note": (
+            "tcp carries hidden_dim*dtype_bytes bytes/token; inmem keeps flow's "
+            "historical 64-byte/token payload because the in-memory path has no "
+            "TcpTransportConfig."
+            if args.hidden_dim is not None
+            else "Historical 64-byte/token synthetic payload (hidden_dim unset)."
+        ),
         "profiles": {
-            "latency": {
-                "micro_batch": int(latency_inmem["micro_batch"]),
-                "tcp_max_inflight": int(latency_tcp["tcp_max_inflight"]),
-            },
-            "balanced": {
-                "micro_batch": int(balanced_inmem["micro_batch"]),
-                "tcp_max_inflight": int(balanced_tcp["tcp_max_inflight"]),
-            },
-            "throughput": {
-                "micro_batch": int(throughput_inmem["micro_batch"]),
-                "tcp_max_inflight": int(throughput_tcp["tcp_max_inflight"]),
-            },
+            "latency": profile_entry(latency_tcp, latency_inmem),
+            "balanced": profile_entry(balanced_tcp, balanced_inmem),
+            "throughput": profile_entry(throughput_tcp, throughput_inmem),
         },
         "candidates": {
             "tcp": tcp_candidates,
@@ -241,7 +335,10 @@ def main() -> int:
     for name in ("latency", "balanced", "throughput"):
         profile = payload["profiles"][name]
         print(
-            f"- {name}: micro_batch={profile['micro_batch']} tcp_max_inflight={profile['tcp_max_inflight']}"
+            f"- {name}: micro_batch={profile['micro_batch']} "
+            f"tcp_max_inflight={profile['tcp_max_inflight']} "
+            f"tcp p95={profile['tcp']['p95_avg_ms']:.1f}ms "
+            f"spread={profile['tcp']['spread']:.2f}x"
         )
 
     return 0
