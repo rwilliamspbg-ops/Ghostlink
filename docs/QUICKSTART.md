@@ -93,6 +93,11 @@ Ghostlink offloads model tensor splits across connected nodes via `ggml-rpc`.
 This requires a model that is actually present locally (see *Models* below);
 the installer does not provide one.
 
+The API server writes `$INSTALL_DIR/api_key.txt` on first start. Use its
+contents as a Bearer token (`curl -H "Authorization: Bearer $(cat
+$INSTALL_DIR/api_key.txt)" ...`); the control plane proxies authenticated
+calls on `:8000`. Without a token, `/v1/*` returns 401.
+
 ### Single-host validation (no second machine)
 
 ```bash
