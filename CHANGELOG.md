@@ -20,6 +20,15 @@ All notable changes to Ghostlink Studio are documented here.
 
 - Full suite green: E2E **19/19** via `ghostlink_gui_modern/scripts/e2e-stack.sh` (disposable llama + ghost-link API + control-plane + Vite, exits 0), unit **411/411** across 29 files, `npm run build` + `check-dist-assets` OK, `npm run lint` exit 0, Go `build`/`vet`/`test` all ok, `cargo test --workspace` 12 suites ok / 0 failed.
 
+### Docs — roadmap/status truth refresh (`docs/roadmap-truth`, 2027-01-01)
+
+- `docs/ROADMAP.md`: refreshed the "Current truth" header to 2027-01-01 @ `b1f9b93` (v3.0.1), fixed the malformed v2.3/v2.4 task-runtime line, recorded v2.4 child fan-out as shipped, and added dated status updates to Horizon 2 items 1–6, the Enterprise Trust Track RBAC/RPC rows, the competitive scorecard, and the Risks section. Added a "Performance & UX hardening wave (2027-01-01)" section listing shipped workstreams, evidence commands, and explicit not-run limits (GPU/LAN/WAN/container preflight/CI).
+- `docs/ROADMAP_AUDIT_2026-10-27.md`: appended a §12 dated status note; historical sections untouched.
+- `docs/INDEX.md`: new index of active docs, including `PERF_HARDENING.md`, `DISTRIBUTED_BENCHMARKS.md`, `AUTO_PLACEMENT.md`, `LOCAL_INFERENCE_TUNING.md`, and the realistic JSON artifacts; also resolves the archive index's link to `docs/INDEX.md`.
+- `README.md`: corrected the API-key role list (`Admin`/`Operator`/`Viewer` → 4 roles including `inference`) and the stale "main is v2.7.0" note (now v3.0.1). W4b full-stack installer/release text untouched.
+- Verification: `python3 scripts/verify_changelog_audit.py` (42 citations resolve), `./scripts/verify_no_stub_todos.sh` (clean), markdownlint (0 issues/182 files), `cargo test --workspace` (13 suites, 1077 passed / 0 failed), `go build ./...` / `go vet ./...` / `go test ./...` in `control-plane` (all ok).
+- Not run: GPU inference, LAN/WAN two-node split or netem measurement, container preflight, and CI workflow execution. No throughput or distributed speedup is claimed.
+
 ## [3.0.1] - 2026-12-15
 
 ### Fixed
