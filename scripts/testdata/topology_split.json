@@ -1,0 +1,19 @@
+{
+  "count": 2,
+  "nodes": [
+    {"id": "coordinator", "role": "coordinator"},
+    {"id": "contributor", "role": "contributor"}
+  ],
+  "placement_plan": {
+    "distributed_active": true,
+    "has_plan": true,
+    "model_name": "stories15M-q4_0",
+    "summary_text": "Model stories15M-q4_0 with distributed on: split 0.50 on coordinator (3.0 GB RAM (CPU)), 0.50 on contributor (3.0 GB RAM (CPU))",
+    "tensor_splits": [
+      {"node_id": "coordinator", "label": "coordinator", "weight": 0.5, "percentage": 0.5, "vram_gb": 0.0, "system_memory_gb": 3.0, "capacity_label": "3 GB RAM (CPU)"},
+      {"node_id": "contributor", "label": "contributor", "weight": 0.5, "percentage": 0.5, "vram_gb": 0.0, "system_memory_gb": 3.0, "capacity_label": "3 GB RAM (CPU)"}
+    ],
+    "rpc_hosts": ["172.31.0.11:50052"],
+    "remote_share": 0.5
+  }
+}

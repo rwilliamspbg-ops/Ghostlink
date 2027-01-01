@@ -7681,9 +7681,8 @@ fn start_openai_api_server(port: u16, host: &str) -> Result<()> {
             requested_model.clone()
         };
 
-        // Model size (weights only) for the placement policy. Moved here so
-        // the policy sees the same number the loader would use; the async block
-        // below no longer recomputes it.
+        // Model size (weights only) for the placement policy, using the same
+        // settings.model_path fallback as the loader.
         let model_size_gb = {
             let mut candidates: Vec<std::path::PathBuf> = Vec::new();
             if let Ok(p) = native_engine::NativeEngineClient::resolve_model_path(&selected_model) {
@@ -7700,6 +7699,11 @@ fn start_openai_api_server(port: u16, host: &str) -> Result<()> {
                         candidates.push(entry.path());
                     }
                 }
+            }
+            let configured_model_path =
+                PathBuf::from(lock_state(&state).settings.model_path.clone());
+            if candidates.is_empty() && configured_model_path.is_file() {
+                candidates.push(configured_model_path);
             }
             candidates
                 .into_iter()
@@ -7954,7 +7958,20 @@ fn start_openai_api_server(port: u16, host: &str) -> Result<()> {
             };
 
             if peers.is_empty() {
-                (None, None, None, None, require_offload, None)
+                // require_cluster_offload must not be satisfiable by an empty
+                // peer set: fail closed instead of quietly single-node-ing a
+                // load the user asked to keep distributed.
+                let warn = if require_offload {
+                    Some(
+                        "distributed_inference is enabled but no RPC peer was usable \
+                         (none discovered, all excluded by the build-fingerprint/secret/\
+                         allowlist policy, or the model fits locally)"
+                            .to_string(),
+                    )
+                } else {
+                    None
+                };
+                (None, None, None, warn, require_offload, None)
             } else {
                 // RPC TLS: plan one client proxy per peer and drop any peer
                 // whose proxy does not come up, before the tensor split is
@@ -8120,6 +8137,21 @@ fn start_openai_api_server(port: u16, host: &str) -> Result<()> {
                 "error": decision.detail,
                 "placement_policy": decision.to_json(),
             }));
+        }
+
+        // Never fall back to single-node silently: when distributed was
+        // explicitly requested and this request ended up with no RPC plan, say
+        // why and point at the fail-closed switch. The pre-existing
+        // `dist_warning`/require_offload path still hard-errors when the user
+        // configured GHOSTLINK_REQUIRE_CLUSTER_OFFLOAD=1.
+        let distributed_requested = lock_state(&state).settings.distributed_inference;
+        if distributed_requested && rpc_servers.is_none() && !require_offload {
+            tracing::warn!(
+                "distributed_inference=true but this request fell back to single-node: \
+                 no usable RPC peer/plan (discovery, build-fingerprint/secret admission, \
+                 or tensor-class routing left nothing to offload). Set \
+                 GHOSTLINK_REQUIRE_CLUSTER_OFFLOAD=1 to fail this load instead."
+            );
         }
 
         if let Some(err) = rpc_tls_plan_error {

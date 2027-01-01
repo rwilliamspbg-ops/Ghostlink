@@ -32,6 +32,12 @@ SETTINGS_PATH="${GHOSTLINK_SETTINGS_PATH:-/app/settings.json}"
 API_KEY_PATH="${GHOSTLINK_API_KEY_PATH:-/app/api_key.txt}"
 TLS_CERT_PATH="${GHOSTLINK_TLS_CERT_PATH:-/tmp/tls_cert.pem}"
 TLS_KEY_PATH="${GHOSTLINK_TLS_KEY_PATH:-/tmp/tls_key.pem}"
+# -ngl is read from the environment so operators/CI can request real layer
+# offload (e.g. GHOSTLINK_LLAMA_NGL=-1 for a CPU-only tensor split) while the
+# default stays 0 (CPU-safe, connectivity-only). The value is written into
+# settings.json as well as exported, so /api/settings, the placement plan and
+# the actual llama-server command line all report the same effective ngl.
+NGL="${GHOSTLINK_LLAMA_NGL:-0}"
 # auth::load_or_create_api_key() reuses whatever's already at this path
 # verbatim (trimmed) instead of generating a random one, so pre-seeding it
 # here gives scripts/rpc_fabric_assert.py a fixed, known bearer token
@@ -44,7 +50,7 @@ cat > "$SETTINGS_PATH" <<JSON
 {
   "inference_backend": "native",
   "native_engine": "llama_server",
-  "ngl": 0,
+  "ngl": ${NGL},
   "model_path": "${MODEL_PATH}",
   "models_dir": "${MODELS_DIR}",
   "llama_server_url": "http://127.0.0.1:8080/completion",
@@ -56,6 +62,11 @@ cat > "$SETTINGS_PATH" <<JSON
   "gui_port": 5173,
   "threads": 4,
   "ctx_size": 4096,
+  # ctx_size_auto would derive a small context from the model size (128 for
+  # stories15M), which makes the coordinator's own system prompt + a normal
+  # user message exceed the limit. Pin the documented 4096 so the container's
+  # API and its llama-server agree; -ngl still defaults to 0 (CPU-safe).
+  "ctx_size_auto": false,
   "parallel_slots": 1,
   "temperature": 0.7,
   "top_p": 0.9,
@@ -84,9 +95,10 @@ cat "$SETTINGS_PATH"
 printf '%s' "$API_KEY" > "$API_KEY_PATH"
 log "seeded fixed API key at $API_KEY_PATH (len=${#API_KEY})"
 
-# CPU-only container: force llama-server's -ngl to 0 regardless of any
-# VRAM-based auto-detection main.rs might otherwise attempt.
-export GHOSTLINK_LLAMA_NGL="${GHOSTLINK_LLAMA_NGL:-0}"
+# CPU-only container: default to llama-server's -ngl 0 (CPU-safe,
+# connectivity-only) unless GHOSTLINK_LLAMA_NGL was set explicitly (e.g. -1
+# for a CPU-only tensor split, which still offloads layers to the RPC peer).
+export GHOSTLINK_LLAMA_NGL="$NGL"
 export GHOSTLINK_NODE_ID="$NODE_ID"
 export GHOSTLINK_DISCOVERY_LISTEN="$DISCOVERY_LISTEN"
 export GHOSTLINK_DISCOVERY_BROADCAST="$DISCOVERY_BROADCAST"

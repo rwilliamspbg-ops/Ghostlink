@@ -32,7 +32,7 @@ services:
       GHOSTLINK_CONTRIBUTE_COMPUTE: "true"
       GHOSTLINK_DISTRIBUTED_INFERENCE: "false"
       GHOSTLINK_RPC_PORT: "50052"
-      GHOSTLINK_DISCOVERY_BROADCAST: "255.255.255.255:45885"
+      GHOSTLINK_DISCOVERY_BROADCAST: "${GHOSTLINK_BENCH_BROADCAST:-172.31.0.255:45885}"
       GHOSTLINK_RPC_SERVER_LOG: "/tmp/ggml-rpc-server.log"
       GHOSTLINK_SETTINGS_PATH: "/tmp/settings.json"
       GHOSTLINK_MODELS_PATH: "/tmp/models.json"
@@ -80,14 +80,14 @@ services:
       GHOSTLINK_API_HOST: "0.0.0.0"
       GHOSTLINK_API_PORT: "8003"
       GHOSTLINK_CONTRIBUTE_COMPUTE: "false"
-      GHOSTLINK_DISTRIBUTED_INFERENCE: "false"
+      GHOSTLINK_DISTRIBUTED_INFERENCE: "${GHOSTLINK_BENCH_DISTRIBUTED:-true}"
       GHOSTLINK_RPC_PORT: "50052"
-      GHOSTLINK_DISCOVERY_BROADCAST: "255.255.255.255:45885"
+      GHOSTLINK_DISCOVERY_BROADCAST: "${GHOSTLINK_BENCH_BROADCAST:-172.31.0.255:45885}"
       GHOSTLINK_SETTINGS_PATH: "/tmp/settings.json"
       GHOSTLINK_MODELS_PATH: "/tmp/models.json"
       GHOSTLINK_API_KEY_PATH: "/tmp/api_key.txt"
       GHOSTLINK_API_KEY: "ghostlink-rpc-fabric-bench-test-key-0123456789abcdef0123456789ab"
-      GHOSTLINK_LLAMA_NGL: "${GHOSTLINK_BENCH_NGL:-0}"
+      GHOSTLINK_LLAMA_NGL: "${GHOSTLINK_BENCH_NGL:--1}"
       RUST_LOG: "info,ghost_link=debug"
     depends_on:
       rpc-bench-contributor:
@@ -104,6 +104,56 @@ services:
       start_period: 10s
     cpus: '4'
     mem_limit: 3g
+
+  rpc-bench-single:
+    build:
+      context: .
+      dockerfile: Dockerfile.rpc-fabric
+    container_name: ghostlink-rpc-bench-single
+    hostname: rpc-bench-single
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp
+      - /var/tmp
+    networks:
+      ghostlink-rpc-fabric-bench:
+        ipv4_address: 172.31.0.13
+    environment:
+      GHOSTLINK_API_KEYS_PATH: "/tmp/api_keys.json"
+      GHOSTLINK_SESSIONS_PATH: "/tmp/sessions.json"
+      GHOSTLINK_SESSION_SUMMARIES_PATH: "/tmp/session_summaries.json"
+      GHOSTLINK_SCHEDULES_PATH: "/tmp/schedules.json"
+      GHOSTLINK_APPROVALS_PATH: "/tmp/approvals.json"
+      GHOSTLINK_DATA_DIR: "/tmp/data"
+      GHOSTLINK_JWT_SECRET_PATH: "/tmp/jwt_secret.txt"
+      GHOSTLINK_NODE_ID: "rpc-bench-single"
+      GHOSTLINK_API_HOST: "0.0.0.0"
+      GHOSTLINK_API_PORT: "8003"
+      GHOSTLINK_CONTRIBUTE_COMPUTE: "false"
+      GHOSTLINK_DISTRIBUTED_INFERENCE: "false"
+      GHOSTLINK_RPC_PORT: "50052"
+      GHOSTLINK_DISCOVERY_BROADCAST: "${GHOSTLINK_BENCH_BROADCAST:-172.31.0.255:45885}"
+      GHOSTLINK_SETTINGS_PATH: "/tmp/settings.json"
+      GHOSTLINK_MODELS_PATH: "/tmp/models.json"
+      GHOSTLINK_API_KEY_PATH: "/tmp/api_key.txt"
+      GHOSTLINK_API_KEY: "ghostlink-rpc-fabric-bench-test-key-0123456789abcdef0123456789ab"
+      GHOSTLINK_LLAMA_NGL: "0"
+      RUST_LOG: "info,ghost_link=debug"
+    ports:
+      - "8021:8003"
+    healthcheck:
+      test: ["CMD", "curl", "-fk", "https://localhost:8003/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+    cpus: '4'
+    mem_limit: 3g
+
 
 networks:
   ghostlink-rpc-fabric-bench:
