@@ -1,15 +1,15 @@
 # Ghostlink: Path to Category Leadership
 
 > [!NOTE]
-> **Current truth (Verified: 2026-09-03)**
-> - **Last audited against codebase:** 2026-10-27 @ commit `6587719` (v2.5.0) — see `docs/ROADMAP_AUDIT_2026-10-27.md`.
+> **Current truth (Verified: 2027-01-01)**
+> - **Last audited against codebase:** 2027-01-01 @ commit `b1f9b93` (`integration/perf-ux`, v3.0.1). The 2026-10-27 audit of `6587719` (v2.5.0) is historical; a dated status note was appended to `docs/ROADMAP_AUDIT_2026-10-27.md` and the refresh is recorded in the CHANGELOG Unreleased section.
 > - **Proven & Shipped on `main`:**
 >   - **Distributed Capacity Splitting**: Heterogeneous VRAM/RAM splitting via `ggml-rpc` (loading and running 30B-class MoE models split across nodes that individual machines cannot hold alone).
 >   - **Contributor Supervision & Drain-and-Restart**: Active process supervision (`RpcSupervisor`) revokes advertisements on worker crash; mid-request contributor loss drains non-viable topology and fails requests cleanly without output corruption.
 >   - **Version-Mismatch Rejection**: Peer discovery checks `rpc_build_id` and excludes confirmed `ggml-rpc` build mismatches to prevent silent tensor output corruption.
->   - **Scoped Role-Based Access Control**: 4-role API key authorization (`owner`, `operator`, `inference`, `viewer`) with persisted hashed key storage (`api_keys.json`).
->   - **Task Runtime & Human-in-the-Loop Review (v2.3)**: Durable Projects, Tasks, AgentRuns, ReviewPackets, deterministic shell Judge policy, and Studio review UI shipped on  (v2.4 child fan-out in progress).
-  - **RPC Admission & Audit Rotation**: `rpc_shared_secret` HMAC challenge handshake, `rpc_allowed_peers` IP allowlisting, and bounded audit log rotation/retention (`audit_log.jsonl.N`).
+>   - **Scoped Role-Based Access Control**: 4-role API key authorization (`owner`, `operator`, `inference`, `viewer`) with persisted hashed key storage (`api_keys.json`); multi-tenant/multi-namespace RBAC remains absent.
+>   - **Task Runtime & Human-in-the-Loop Review (v2.3)**: Durable Projects, Tasks, AgentRuns, ReviewPackets, deterministic shell Judge policy, and Studio review UI shipped; v2.4 child fan-out (max_depth=1, max_children=4) also shipped.
+>   - **RPC Admission & Audit Rotation**: `rpc_shared_secret` HMAC challenge handshake, `rpc_allowed_peers` IP allowlisting, and bounded audit log rotation/retention (`audit_log.jsonl.N`). Wire-level RPC TLS ships opt-in via `enable_rpc_tls` (terminator + pinned client proxy, fail-closed); mTLS between fabric nodes is still not implemented.
 > - **Security hardening (2026-12-10):** RPC TLS terminator enforcement/fail-closed, authenticated mDNS, replay-hardened UDP, and coordinator no-downgrade peer exclusion. See `CHANGELOG.md` Unreleased and `docs/SECURITY_MODEL.md`.
 > - **Unproven / In Progress:** High usable tokens-per-second (tok/s) throughput on network-bound split layers, and live mid-generation token/state migration. RPC transport encryption is shipped opt-in (`enable_rpc_tls`): the terminator enforces `rpc_allowed_peers` + live `rpc_shared_secret` admission and fails closed on non-loopback binds with incomplete policy. mTLS between fabric nodes, mixed TLS/non-TLS fallback, and per-request token migration remain open; mixed mode now fails closed rather than downgrading. See `docs/SECURITY_MODEL.md` and `docs/KNOWN_LIMITATIONS.md`.
 
@@ -192,6 +192,26 @@ plan's approach would have been.
 
 ---
 
+## Performance & UX hardening wave (2027-01-01)
+
+Consolidated status for the perf/UX workstreams merged into `integration/perf-ux` (base `b1f9b93`, v3.0.1). This section is a status index, not a new claim: each row separates what is implemented and evidenced from what was **not** run. No distributed speedup or full-stack publication is claimed here.
+
+| Workstream | Branch / tip | Shipped | Evidence | Not run |
+| --- | --- | --- | --- | --- |
+| Measurement & realistic payloads | `perf/measurement` (`98fc8ad`) | 8 KB/token realistic matrix, closed-loop concurrency, external profiling harness, non-stateful `make bench`/read-only API smoke, matrix-aware drift check | `docs/PERF_HARDENING.md`, `docs/PERF_BASELINE_REALISTIC.json`, `docs/FLOW_PERF_TUNING_REALISTIC.json`; `scripts/flow_perf_snapshot.py`, `scripts/profile_flow.py`, `scripts/check_perf_drift.py` | CPU/loopback only on a 4-vCPU sandbox; no GPU, no real NIC, no model inference. `flow` is synthetic bytes/pipeline throughput — not LLM tok/s and not network throughput |
+| Distributed proof & compute split | `perf/distributed-proof` (`d87ad8b`), `perf/launcher-rpc` (`8c66f10`) | `--require-compute-split`, `--require-parity` comparator, two-process LAN harness, WAN netem matrix, fail-closed defaults/log policy, launcher RPC fix | `docs/DISTRIBUTED_BENCHMARKS.md`, `scripts/rpc_fabric_benchmark.py`, `scripts/rpc_fabric_assert.py`, `scripts/two_node_split_lan.py`, `scripts/wan_netem_matrix.py`, `tests/test_rpc_fabric_compute_split.py` | No two-machine LAN/WAN split or throughput run here; loopback only; no GPU results |
+| Runtime plan/tune | `perf/runtime-tune-plan` (`12861af`) | `ghost-link plan`/`tune` dry-run and capped sweep, placement policy docs, llama.cpp/llama-server tuning defaults | `docs/AUTO_PLACEMENT.md`, `docs/LOCAL_INFERENCE_TUNING.md` | Static planning/tuning only; no continuous rebalancing or mid-token migration |
+| Runtime placement | `perf/runtime-placement` (`2381b66`) | Placement policy and distributed doctor, `distribution_mode` precedence tests | `crates/ghost-link/src/placement_policy.rs`, `crates/ghost-link/src/main.rs` | Production multi-tenant placement not evaluated |
+| Installer/UX fixes | `ux/installer` (`0f04b7b`) | Launcher memory preflight, clean-clone settings overlay, default 4B Gemma, GUI build integrity/accessibility, generated API key docs | CHANGELOG Unreleased, `launch.sh`, GUI tests, `docs/QUICKSTART.md` | No GPU/real 7B/8B model load, no LAN/WAN, no container preflight, no CI run |
+| Full-stack release | `ux/full-release` (`890ae20`) | Full-stack bundle build/verify, install verification, DEPLOYMENT/QUICKSTART/README | `scripts/release_bundle.sh`, `scripts/install.sh`, `.github/workflows/release-artifacts.yml`, `docs/DEPLOYMENT.md` | Workflow not executed here; GitHub release v3.0.1 assets on `main` are CLI-only — the full bundle is published via the full-release workflow, not yet on `main` |
+| Docs truth | `docs/roadmap-truth` (this branch) | ROADMAP/audit/INDEX/CHANGELOG/README refresh | this commit | Docs-only; no runtime claim |
+
+**Verification run for this change:** `cargo test --workspace` — 13 suites, 1077 passed / 0 failed, exit 0; `go build ./...` / `go vet ./...` / `go test ./...` in `control-plane` — all ok, exit 0; `python3 scripts/verify_changelog_audit.py` — 42 citations resolve; `./scripts/verify_no_stub_todos.sh` — clean; markdownlint-cli2 — 0 issues across 182 markdown files.
+
+**Explicit limits:** GPU inference, a real 7B/8B model load, LAN/WAN two-node measurement, WAN netem, container preflight, and CI workflow execution were not run. `flow` numbers are synthetic pipeline throughput, never presented as LLM token/s. The distributed path is implemented and fail-closed; no split/throughput speedup is claimed because no such measurement exists.
+
+---
+
 ## Horizon 1 (0–3 months): Harden what's already differentiated
 
 Ship things that are cheap relative to their credibility payoff, and that
@@ -219,6 +239,8 @@ make the Priority Zero fix land on solid ground.
    (Qwen2.5-1.5B-Instruct-Q4_K_M) and real, checked evidence
    (`real_inference: true` plus contributor RPC-log connection counts), not
    just a settings flag.
+
+   **Status update (2027-01-01):** the CI gate exists (`.github/workflows/distributed-e2e.yml` plus `scripts/rpc_fabric_assert.py`, which asserts `real_inference: true` and contributor connection evidence). It is a regression gate, not a published two-machine throughput measurement; the hardware/benchmark gaps described below remain.
 
    **What it found**: with `-ngl 0` — the CPU-safety default this Docker
    fabric forces everywhere, including in the CI gate — `--rpc`/`-ts` are
@@ -386,12 +408,17 @@ Once Priority Zero is real and provable, these make it hard to copy.
    without corrupting output is a real research-adjacent problem... a
    simpler 'drain and restart the affected request' fallback is an
    acceptable first cut" — and that first cut hasn't been attempted either.
-    **Status update (2026-10-27): corrected.** The first-cut drain+restart described above is **not** present on the real serving path (`handle_gui_model_load` → `llama-server --rpc`): `load_balance::rebalance()` has zero callers in `ghost-link`, and the real path launches one `llama-server` process per model load with no rebalancing concept. `RpcSupervisor` (contributor-child respawn) and contributor-loss handling at discovery time exist, but mid-request drain-and-restart on the real path does not. Live mid-token stage migration remains open.
-   scoping, not a fast-follow bolted onto an unrelated feature.
+    **Status update (2026-10-27): corrected.** The first-cut drain+restart described above is **not** present on the real serving path (`handle_gui_model_load` → `llama-server --rpc`): `load_balance::rebalance()` has zero callers in `ghost-link`, and the real path launches one `llama-server` process per model load with no rebalancing concept. `RpcSupervisor` (contributor-child respawn) and contributor-loss handling at discovery time exist, but mid-request drain-and-restart on the real path does not. Live mid-token stage migration remains open. This is a scoped next step, not a fast-follow bolted onto an unrelated feature.
+
+   **Status update (2027-01-01):** still not implemented on the real serving path. `load_balance::rebalance()` has zero callers in `ghost-link`, and the real path launches one `llama-server` per model load with no rebalancing concept. The W3a/W3b runtime work added `ghost-link plan`/`tune`, a placement policy, and a distributed doctor, but none of it rebalances a live request or drains/restarts a contributor mid-generation. No resilience or throughput claim is made for this item.
+
 2. **Speculative decoding across heterogeneous nodes** — a small/fast node
    (or NPU) drafts, a large/slow node verifies. This is a genuinely novel
    angle: nobody targets *consumer heterogeneous* hardware for this pattern
    the way Ghostlink's discovery+placement layer already could.
+
+   **Status update (2027-01-01):** cross-node speculative decoding remains blocked upstream — llama.cpp has no remote draft-model protocol, and the 2026-10-27 audit records it as BLOCKED. Local draft (`GHOSTLINK_DRAFT_MODEL`) plus distributed verification works, but there is no coordinator-draft/contributor-verify split. This item is not shipped and not partially shipped across nodes.
+
 3. **Hugging Face Hub integration**: model search/download/quantization
    selection directly from the GUI and CLI (`ghost-link models pull
    <hf-repo>`), auto-picking a GGUF quant that fits the *cluster's*
@@ -405,8 +432,14 @@ Once Priority Zero is real and provable, these make it hard to copy.
    framing: *cluster-aggregate-VRAM-aware* quant selection specifically —
    picking a quant sized to what the whole discovered cluster can hold,
    not one node.
+
+   **Status update (2027-01-01):** cluster-aggregate sizing is now wired in the GUI download path — `handle_gui_model_download` sums local plus discovered peer VRAM (when `distributed_inference` is on) and passes that total to quant selection, instead of single-node VRAM. The CLI pull path still sizes to the local node, so the gap is narrowed for GUI downloads, not eliminated for every entry point.
+
 4. **LoRA / adapter support** in the native engine path — increasingly
    table-stakes, currently absent.
+
+   **Status update (2027-01-01):** LoRA/adapter passthrough shipped in 2.6.0 — `RuntimeSettings.lora_path` (comma-separated) is applied as one `--lora` per adapter in `native_engine.rs`. Remaining: no adapter registry/UI management and no per-adapter API CRUD; loading is configuration-driven.
+
 5. **RBAC + audit logging that's actually populated.** **Status check
    (2026-08-08): audit logging and API key role gating (Admin/Operator/Viewer) are done; full multi-user/multi-tenant RBAC is not.**
    `/api/security/audit-log` used to be hardcoded to always return empty;
@@ -419,12 +452,17 @@ Once Priority Zero is real and provable, these make it hard to copy.
    any team/household deployment beyond a single operator. **This is the
    #1 priority in the "Enterprise Trust Track" section below** — see that
    section for scope and sequencing relative to RPC peer auth.
+
+   **Status update (2027-01-01):** the 2026-08-08 note lists three roles; the implementation has four (`Owner`/`Operator`/`Inference`/`Viewer`). Durable audit logging is no longer in-memory-only: `audit_log.rs` appends every event to `audit_log.jsonl` (override `GHOSTLINK_AUDIT_LOG_PATH`) with bounded rotation/retention (`audit_log.jsonl.N`) and an Admin-gated `GET /api/security/audit-log/export` (`?format=json|cef`); the capped live feed still resets on restart. Multi-user/multi-tenant RBAC, namespacing, and per-model/tool permissions remain absent.
+
 6. **Plugin marketplace-lite**: a `plugins.toml`-style registry (mirroring
    the existing `mcp_servers.toml` pattern) so third-party
    `InferenceBackendPlugin`/MCP-tool implementations can be discovered and
    installed by name/URL instead of hand-written and compiled in. Lowers
    the bar from "fork and add a Rust file" to "add one line of config" —
    the same shift that made VS Code's and Ollama's ecosystems take off.
+
+   **Status update (2027-01-01):** plugin registry/loader shipped — `BackendPluginRegistry::load_from_plugins_file` / `from_env_and_plugins_file` read `plugins.toml` (copy from `plugins.toml.example`) and a backend can be selected by `inference_backend`; it is wired into backend selection. Remaining: no installer/marketplace UI, no signing/verification, and no hosted registry; plugins are OpenAI-compatible HTTP endpoints configured locally.
 
 ## Horizon 3 (9–18 months): Category-defining bets
 
@@ -487,6 +525,8 @@ arrived at independently. That convergence is the strongest signal in this
 whole review: treat those two as the actual next security work, not
 speculative gold-plating.
 
+**Status update (2027-01-01):** two rows in that fact-check table are stale. RBAC is 4-role single-operator (`Owner`/`Operator`/`Inference`/`Viewer`) with hashed persisted keys; multi-tenant/namespacing is still absent. RPC authentication shipped as the HMAC admission handshake (2026-08-15), and wire-level RPC TLS now ships opt-in via `enable_rpc_tls` (terminator + pinned client proxy, fail-closed on incomplete non-loopback policy); mTLS between fabric nodes is still not implemented. Neither row should be read as "closed" for tenancy or mTLS.
+
 ### Fold into Horizon 1/2 as-is (no identity risk, closes gaps this doc already flagged)
 
 1. **Scoped API keys / RBAC** — teams/projects namespacing, least-privilege
@@ -545,8 +585,10 @@ speculative gold-plating.
    (still plain TCP), and an on-path attacker riding the same source IP
    during the admission window isn't stopped by it. True wire-level
    confidentiality would need a dual-proxy TLS tunnel on both ends (reusing
-   `tls.rs`'s existing cert infra) — noted as a further follow-up, not
-   attempted here.
+   `tls.rs`'s existing cert infra) — noted as a further follow-up, not attempted here.
+
+   **Status update (2027-01-01):** the 30 s TTL figure above is historical — admission TTL was raised to 300 s for 30B-class model loads in the 2026-10-27 audit addendum (`rpc_cluster.rs`, `RPC_ADMISSION_TTL`). The handshake design and its limits are unchanged.
+
 3. **Durable, exportable audit log** — upgrade the existing in-memory
    capped log (`AUDIT_LOG_CAP`) to append-only persistent storage plus a
    JSON/CEF export path. This extends what already shipped rather than
@@ -572,6 +614,12 @@ speculative gold-plating.
    extension value, unlike the pipe-delimited CEF header). Log
    rotation/retention policy remains a deliberate fast-follow, not
    attempted here — the file is append-only and unbounded.
+
+   **Status update (2027-01-01):** the fast-follow landed — `audit_log.rs`
+   enforces bounded rotation/retention (`AUDIT_LOG_MAX_BYTES/LINES/FILES`,
+   `audit_log.jsonl.N`) and the 2026-10-27 audit confirms rotation/retention
+   shipped. The append-only-unbounded wording above is historical.
+
 4. **OpenTelemetry tracing**, layered on top of the *already-real*
    Prometheus metrics, plus finally checking in the Grafana dashboard JSON
    that Horizon 1 item 4 has called for since before v1.17 and that's
@@ -685,7 +733,7 @@ lands.
 | Single self-hosted binary, no k8s/Python env | ✗ | ✓ | ✓ | ✓ |
 | Prometheus + Grafana out of the box | Partial | ✗ | ✗ | ✓ |
 | Plugin system for custom backends | ✗ | ✗ | ✗ | ✓ (shipped this sprint) |
-| Official client SDKs | Partial | ✗ | ✗ | ✓ (Python shipped; JS planned H1) |
+| Official client SDKs | Partial | ✗ | ✗ | ✓ (Python and JS/TS shipped) |
 | Continuous rebalancing on node join/leave/degrade | ✗ | n/a | n/a | ✓ *(H2 target)* |
 
 ## How we'll know it's working
@@ -701,6 +749,12 @@ lands.
   not yet there (1.5-2.5 tok/s) and the setup was not one-command (manual
   native builds on both machines, plus real debugging of a driver-level
   bug to get there). Don't call this item done from that entry alone.
+
+   **Status update (2027-01-01):** the capacity half is confirmed on real
+   hardware in `BENCHMARKS.md` (30B-class model too large for one node,
+   served split with correct output); the usable-speed half and the
+   one-command setup remain open. No speedup number is claimed.
+
 - Time-to-first-distributed-chat-completion on fresh hardware: target
   under 5 minutes from `curl | sh` to a cluster-routed response.
 - GitHub stars/forks growth rate and PyPI/npm SDK download counts as
@@ -790,3 +844,12 @@ lands.
   ride through without the secret; the actual RPC byte stream itself is
   still unencrypted plain TCP, an honestly-documented remaining gap, not a
   silent one).
+
+---
+
+### Risk status update (2027-01-01)
+
+- **Version mismatch / silent corruption:** the build-fingerprint gate now exists — mismatched peers are excluded from distributed RPC and `/api/cluster/topology` surfaces `build_id_status`. The 2026-08-08 "no way to detect this from the API surface alone" caveat is superseded for detection, but the trigger threshold is still not fully characterized (small models pass despite mismatch). Risk is reduced, not closed.
+- **Unsupervised contributor child / 90-second timeout:** both addressed — `RpcSupervisor` with respawn and advertisement revocation, and a dynamic peer-aware `compute_model_ready_timeout` (90s floor to 1800s). The "no supervision / hardcoded 90s" wording is superseded.
+- **Priority Zero CI gate:** the multi-process distributed E2E gate exists (`.github/workflows/distributed-e2e.yml`, with assertions in `scripts/rpc_fabric_assert.py`); the 2026-08-08 "still needs the CI integration test" note is superseded by that gate. It is not a substitute for a published two-machine throughput measurement.
+- **`ggml-rpc-server` authentication:** the protocol still has no native auth; Ghostlink's allowlist proxy + HMAC admission (and opt-in TLS terminator) are the auth boundary, exactly as documented. mTLS between fabric nodes remains not implemented.

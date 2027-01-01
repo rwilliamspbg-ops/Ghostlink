@@ -425,8 +425,7 @@ cargo run -p ghost-link -- dashboard
 Every route below except `/health` requires `Authorization: Bearer <token>` —
 either an API key printed once at server startup (saved to `api_key.txt`),
 or a short-lived JWT exchanged for it via `POST /api/security/jwt/refresh`.
-API keys carry role-based access permissions (`Admin`, `Operator`, or `Viewer`)
-for single-operator access control. Full multi-user / multi-tenant RBAC remains an open roadmap item.
+API keys carry role-based access permissions (`Owner`, `Operator`, `Inference`, `Viewer`) for single-operator access control. Team/project namespacing and multi-user/multi-tenant RBAC remain open roadmap items.
 See [docs/API_REFERENCE.md](docs/API_REFERENCE.md) for full request/response examples
 and [docs/openapi.yaml](docs/openapi.yaml) for a machine-readable spec.
 
@@ -632,7 +631,7 @@ CI enforces the same checks across Ubuntu, Windows, and macOS.
 
 Ghostlink is positioned as a launch-ready open-source foundation with a strong demo story and public-facing collateral.
 
-*Note: `main` branch development is at `v2.7.0`.*
+*Note: `main` is at `v3.0.1`.*
 To publish: merge the release PR, then dispatch the publish workflows against the new tag (see [CONTRIBUTING.md](CONTRIBUTING.md#tag--release-publication-flow)).
 
 ### Current Strengths
