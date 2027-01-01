@@ -152,10 +152,43 @@ jobs:
             export CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++
           fi
           if [[ "${GITHUB_REF}" == refs/tags/* ]] && [[ "${{ steps.gpg-check.outputs.has_key }}" == "true" ]]; then
-            bash scripts/release_bundle.sh ./artifacts/release signed "${{ matrix.artifact_suffix }}" "${{ matrix.target }}"
+            # 5th arg also builds ghostlink-full-<suffix>.tar.gz/.tar.xz and
+            # SHA256SUMS-full-<suffix> with a canonical layout (ghost-link,
+            # control-plane, gui/, SHA256SUMS, MANIFEST.txt).
+            bash scripts/release_bundle.sh ./artifacts/release signed "${{ matrix.artifact_suffix }}" "${{ matrix.target }}" "ghostlink-full-${{ matrix.artifact_suffix }}"
           else
-            bash scripts/release_bundle.sh ./artifacts/release unsigned "${{ matrix.artifact_suffix }}" "${{ matrix.target }}"
+            bash scripts/release_bundle.sh ./artifacts/release unsigned "${{ matrix.artifact_suffix }}" "${{ matrix.target }}" "ghostlink-full-${{ matrix.artifact_suffix }}"
           fi
+
+      - name: Validate full bundle and release assets
+        shell: bash
+        env:
+          SUFFIX: ${{ matrix.artifact_suffix }}
+        run: |
+          set -euo pipefail
+          bash tests/installer/verify_full_bundle.sh "./artifacts/release/ghostlink-full-${SUFFIX}.tar.gz"
+          if [ -f "./artifacts/release/ghostlink-full-${SUFFIX}.tar.xz" ]; then
+            bash tests/installer/verify_full_bundle.sh "./artifacts/release/ghostlink-full-${SUFFIX}.tar.xz"
+          fi
+          for f in \
+            "ghost-link-${SUFFIX}" \
+            "SHA256SUMS-${SUFFIX}" \
+            "SHA256SUMS-full-${SUFFIX}"; do
+            [ -s "./artifacts/release/$f" ] || { echo "::error::missing required release asset: $f"; exit 1; }
+          done
+          # The full checksum must cover every archive that was published.
+          awk '{ n=$NF; sub(/^\*/, "", n); sub(/^\.\//, "", n); print n }' \
+            "./artifacts/release/SHA256SUMS-full-${SUFFIX}" | sort > "$RUNNER_TEMP/full-sums.txt"
+          printf '%s\n' "ghostlink-full-${SUFFIX}.tar.gz" > "$RUNNER_TEMP/expected-sums.txt"
+          if [ -f "./artifacts/release/ghostlink-full-${SUFFIX}.tar.xz" ]; then
+            printf '%s\n' "ghostlink-full-${SUFFIX}.tar.xz" >> "$RUNNER_TEMP/expected-sums.txt"
+          fi
+          sort -o "$RUNNER_TEMP/expected-sums.txt" "$RUNNER_TEMP/expected-sums.txt"
+          diff -u "$RUNNER_TEMP/expected-sums.txt" "$RUNNER_TEMP/full-sums.txt"
+          if [[ "${{ matrix.os }}" == "ubuntu-latest" && "${{ matrix.target }}" == "" ]]; then
+            [ -s "./artifacts/release/sbom.spdx.json" ] || { echo "::error::missing sbom.spdx.json on the native ubuntu build"; exit 1; }
+          fi
+          echo "release assets and full bundle verified for ${SUFFIX}"
 
       - name: Generate SBOM
         if: matrix.os == 'ubuntu-latest' && matrix.target == ''
@@ -170,6 +203,16 @@ jobs:
         uses: actions/attest-build-provenance@v4
         with:
           subject-path: ./artifacts/release/ghost-link-${{ matrix.artifact_suffix }}
+
+      # The primary full-stack archive is attested too. The alternate .tar.xz
+      # is covered by the signed SHA256SUMS-full file, so only one attestation
+      # per platform is needed and the workflow does not depend on xz being
+      # present on every runner.
+      - name: Attest full bundle provenance (tar.gz)
+        if: matrix.os == 'ubuntu-latest' && matrix.target == ''
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: ./artifacts/release/ghostlink-full-${{ matrix.artifact_suffix }}.tar.gz
 
       - name: Upload release artifacts
         uses: actions/upload-artifact@v4
@@ -208,4 +251,7 @@ jobs:
             ./artifacts/release/ghost-link-${{ matrix.artifact_suffix }}*
             ./artifacts/release/SHA256SUMS-${{ matrix.artifact_suffix }}*
             ./artifacts/release/sbom.spdx.json
+            ./artifacts/release/ghostlink-full-${{ matrix.artifact_suffix }}.tar.gz
+            ./artifacts/release/ghostlink-full-${{ matrix.artifact_suffix }}.tar.xz
+            ./artifacts/release/SHA256SUMS-full-${{ matrix.artifact_suffix }}*
           fail_on_unmatched_files: false
