@@ -619,7 +619,7 @@ def main() -> int:
         r.raise_for_status()
         topology_data = r.json()
         logs_result = subprocess.run(
-            ["docker", "logs", "--tail", "2000", COORDINATOR_CONTAINER],
+            ["docker", "logs", "--tail", "5000", COORDINATOR_CONTAINER],
             capture_output=True,
             text=True,
         )
