@@ -128,19 +128,19 @@ instinct.
 **Default vs full stack.** The one-liner above is CLI-only: `ghost-link`
 plus its checksums and an SBOM — not the Go `control-plane` gateway or the
 built React GUI. For the full stack (CLI + control-plane + GUI +
-`ghostlink-studio.sh` start/stop launcher), add `--full` and point it at a
-full bundle:
-
-```bash
-bash scripts/release_bundle.sh ./artifacts/release unsigned   # needs Rust, Go, Node.js
-sh install.sh --full --bundle-dir ./artifacts/release
-```
-
-Note the publishing gap: GitHub releases v3.0.1 are CLI-only — the release
-workflow doesn't attach `control-plane` or `gui/` yet — so `--full` needs a
-bundle you build or receive (see
-[DEPLOYMENT.md](docs/DEPLOYMENT.md#full-bundle-publication-gap)). No
-installer downloads models or weights.
+`ghostlink-studio.sh` start/stop launcher), `sh install.sh --full` downloads
+the published full-stack bundle for your platform/arch
+(`ghostlink-full-<platform>.tar.gz`, usually also `.tar.xz`, plus
+`SHA256SUMS-full-<platform>`) and verifies the archive checksum and every
+file in the bundle's `SHA256SUMS` before installing. A missing full asset, a
+missing checksum, or a checksum mismatch exits non-zero instead of installing
+a partial stack. Point it at a local or mirrored bundle with
+`--bundle-dir`, `--bundle-file`, `--bundle-url` or `GHOSTLINK_FULL_BUNDLE`;
+build one with Rust, Go and Node.js via
+`bash scripts/release_bundle.sh ./artifacts/release unsigned`.
+No installer downloads models or weights. See
+[DEPLOYMENT.md](docs/DEPLOYMENT.md#full-bundle-publication) for the per-platform
+asset names and the fail-closed behavior.
 
 ### Build from source (full stack, including the GUI)
 

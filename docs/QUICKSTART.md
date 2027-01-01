@@ -7,20 +7,29 @@ Ghostlink is a self-hosted LAN orchestrator that turns machines on your network 
 | Setup | Install | You get |
 |---|---|---|
 | **CLI-only** (default) | `sh install.sh` | `ghost-link` CLI + OpenAI-compatible API server on `:8003`. No GUI, no control plane. |
-| **Full stack** | `sh install.sh --full --bundle-dir <dir>` (or `--bundle-file` / `--bundle-url`) | `ghost-link` + Go `control-plane` + built React GUI + `ghostlink-studio.sh` start/stop launcher. User-level, no sudo/systemd. |
+| **Full stack** | `sh install.sh --full` (or `--bundle-dir` / `--bundle-file` / `--bundle-url`) | `ghost-link` + Go `control-plane` + built React GUI + `ghostlink-studio.sh` start/stop launcher. User-level, no sudo/systemd. |
 | **From source / Docker** | clone + `./launch.sh` or `docker compose up` | Full stack built locally, dev mode, GPU backends. |
 
 There is no model download in any installer: models/weights are never fetched for you.
 
-> **Publishing note (as of v3.0.1):** GitHub release assets are CLI-only
-> (`ghost-link-<platform>`, `SHA256SUMS-<platform>`, `sbom.spdx.json`).
-> `scripts/release_bundle.sh` does build the control-plane and the React GUI,
-> but the release workflow does not attach them yet, so `--full` needs a bundle
-> built with `bash scripts/release_bundle.sh ./artifacts/release unsigned`
-> (requires Rust, Go and Node.js) or another full bundle you trust. See
-> [DEPLOYMENT.md](DEPLOYMENT.md#full-bundle-publication-gap) for the exact gap.
-> On Windows, `scripts/install.ps1 -Full -BundleDir <dir>` does the same with
-> `ghostlink-studio.ps1`.
+> **Release assets (ux/full-release):** each release publishes CLI-only assets
+> (`ghost-link-<platform>`, `SHA256SUMS-<platform>`, `sbom.spdx.json`) and
+> full-stack assets (`ghostlink-full-<platform>.tar.gz`, usually also
+> `.tar.xz`, plus `SHA256SUMS-full-<platform>`). `sh install.sh --full`
+> prefers the full-stack asset for the current platform/arch, verifies the
+> archive against `SHA256SUMS-full-<platform>`, then verifies every file in
+> the bundle's `SHA256SUMS`. A missing full asset, a missing checksum, or a
+> checksum mismatch exits non-zero instead of installing a partial stack.
+> Override with `--bundle-dir`, `--bundle-file`, `--bundle-url`, or
+> `GHOSTLINK_FULL_BUNDLE` if you are using a locally built or mirrored bundle.
+> Releases built before this change are CLI-only; for those, build a bundle
+> with `bash scripts/release_bundle.sh ./artifacts/release unsigned`
+> (requires Rust, Go and Node.js) or pass a full bundle you trust. See
+> [DEPLOYMENT.md](DEPLOYMENT.md#full-bundle-publication) for the exact asset
+> names per platform. On Windows,
+> `scripts/install.ps1 -Full` uses the same published full bundle
+> (`ghostlink-full-windows-latest.tar.gz` +
+> `SHA256SUMS-full-windows-latest`) or `-BundleDir`/`-BundleFile`/`-BundleUrl`.
 
 ## Canonical 2-node setup (coordinator + worker)
 

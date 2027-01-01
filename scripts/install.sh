@@ -26,15 +26,19 @@
 #   2. --bundle-file FILE, or GHOSTLINK_FULL_BUNDLE=FILE
 #                        a .tar.gz/.tar.xz of such a bundle
 #   3. --bundle-url URL   the same, downloaded
-#   4. `ghostlink-full-<platform>.tar.gz` attached to the GitHub release
+#   4. ghostlink-full-<platform>.tar.gz/.tar.xz + SHA256SUMS-full-<platform>
+#                        attached to the GitHub release (preferred default)
 #
-# IMPORTANT -- what is actually published today: release assets for v3.0.1 are
-# CLI-only (ghost-link-<platform>, SHA256SUMS-<platform>, sbom.spdx.json).
-# scripts/release_bundle.sh DOES build the Go control-plane and the React
-# GUI, but the release workflow does not attach them. So a bare `--full`
-# one-liner fails with an explanatory error unless you pass a bundle built by
-# release_bundle.sh (see docs/DEPLOYMENT.md, "Full bundle publication").
-# That is a publishing gap, not an installer bug.
+# Release asset contract (ux/full-release): each platform publishes the
+# CLI-only assets (ghost-link-<platform>, SHA256SUMS-<platform>,
+# sbom.spdx.json) AND the full-stack assets
+# (ghostlink-full-<platform>.tar.gz/.tar.xz,
+# SHA256SUMS-full-<platform>). `install.sh --full` prefers the full assets
+# and verifies the archive checksum before extracting it, then verifies every
+# file in the bundle's SHA256SUMS. A missing asset or a bad checksum is a hard
+# error; --full never installs a partial or unverified stack. Releases built
+# before this change are CLI-only, so --full fails closed with the exact build
+# command. Use --bundle-dir/--bundle-file/--bundle-url to supply a bundle.
 #
 # This installer does NOT download models or weights, does not enable system
 # services, and does not modify your shell profile.
@@ -58,6 +62,8 @@ API="https://api.github.com/repos/${REPO}"
 
 VERSION="${VERSION:-latest}"
 INSTALL_DIR="${GHOSTLINK_INSTALL_DIR:-${HOME}/.local/bin}"
+# Overridable for mirrors/tests; default is the upstream release download dir.
+RELEASE_BASE="${GHOSTLINK_RELEASE_BASE:-${GITHUB}/releases/download}"
 
 MODE="cli"
 BUNDLE_DIR=""
@@ -95,12 +101,16 @@ Environment:
   GHOSTLINK_INSTALL_DIR     Install directory (default: ~/.local/bin)
   GHOSTLINK_FULL_BUNDLE     Full bundle path (file or directory), same as
                             --bundle-file/--bundle-dir
+  GHOSTLINK_RELEASE_BASE    Base URL for release downloads (default:
+                            https://github.com/rwilliamspbg-ops/Ghostlink/releases/download)
 
 Full bundle sources: --bundle-dir, --bundle-file/GHOSTLINK_FULL_BUNDLE,
---bundle-url, or a ghostlink-full-<platform>.tar.gz release asset. Current
-GitHub releases do not publish that asset, so `--full` needs a bundle built
-with `bash scripts/release_bundle.sh ./artifacts/release unsigned` (Rust, Go,
-Node.js required) or another full bundle you trust.
+--bundle-url, or the published ghostlink-full-<platform>.tar.gz/.tar.xz plus
+SHA256SUMS-full-<platform>. `--full` tries the published full assets first;
+if they are absent (e.g. an older CLI-only release) it exits non-zero with the
+build command instead of installing a partial stack. Local bundles built with
+`bash scripts/release_bundle.sh DIR unsigned` (Rust, Go, Node.js required) are
+also accepted.
 
 This installer never downloads models/weights and never uses sudo.
 EOF
@@ -193,6 +203,8 @@ esac
 
 bin_asset="ghost-link-${asset_os}${arch_suffix}"
 sums_asset="SHA256SUMS-${asset_os}${arch_suffix}"
+full_basename="ghostlink-full-${asset_os}${arch_suffix}"
+full_sums_asset="SHA256SUMS-full-${asset_os}${arch_suffix}"
 
 # --- Temp workspace --------------------------------------------------------
 tmp_dir="$(mktemp -d)"
@@ -217,24 +229,76 @@ extract_bundle() {
   esac
 }
 
-# Locate the directory that holds the full-stack layout (ghost-link,
-# control-plane, gui/dist), tolerating a single top-level folder in the tarball.
-find_bundle_root() {
+# Pick a canonical or platform-suffixed binary from a bundle root. Canonical
+# names win so a bundle that contains both is still unambiguous.
+pick_bundle_bin() {
+  _root="$1"; _canonical="$2"; _pattern="$3"
+  if [ -f "$_root/$_canonical" ]; then
+    printf '%s\n' "$_root/$_canonical"
+    return 0
+  fi
+  _found="$(find "$_root" -maxdepth 1 -type f -name "$_pattern" ! -name '*.exe' | sort | head -1)"
+  if [ -n "$_found" ]; then printf '%s\n' "$_found"; fi
+  return 0
+}
+
+# Locate the full-stack root (ghost-link, control-plane, gui/dist) and record
+# the exact binary paths in BUNDLE_ROOT/BUNDLE_GHOST_BIN/BUNDLE_CP_BIN.
+# Tolerates a single top-level folder in an archive and platform-suffixed
+# binary names from `release_bundle.sh <platform-suffix>`.
+resolve_bundle_root() {
   _root="$1"
   for _candidate in "$_root" "$_root"/*; do
-    if [ -f "$_candidate/ghost-link" ] && [ -f "$_candidate/control-plane" ] && [ -d "$_candidate/gui/dist" ]; then
-      printf '%s\n' "$_candidate"
+    [ -d "$_candidate" ] || continue
+    _ghost="$(pick_bundle_bin "$_candidate" ghost-link 'ghost-link*')"
+    _cp="$(pick_bundle_bin "$_candidate" control-plane 'control-plane*')"
+    if [ -n "$_ghost" ] && [ -n "$_cp" ]; then
+      BUNDLE_ROOT="$_candidate"
+      BUNDLE_GHOST_BIN="$_ghost"
+      BUNDLE_CP_BIN="$_cp"
       return 0
     fi
   done
-  _found="$(find "$_root" -maxdepth 4 -type f -name control-plane 2>/dev/null | head -1)"
-  [ -n "$_found" ] || return 1
-  _candidate="$(dirname "$_found")"
-  if [ -f "$_candidate/ghost-link" ] && [ -d "$_candidate/gui/dist" ]; then
-    printf '%s\n' "$_candidate"
-    return 0
+  # Fallback: search for control-plane and use its directory.
+  _found="$(find "$_root" -maxdepth 4 -type f -name 'control-plane*' ! -name '*.exe' 2>/dev/null | head -1)"
+  if [ -n "$_found" ]; then
+    _candidate="$(dirname "$_found")"
+    _ghost="$(pick_bundle_bin "$_candidate" ghost-link 'ghost-link*')"
+    _cp="$(pick_bundle_bin "$_candidate" control-plane 'control-plane*')"
+    if [ -n "$_ghost" ] && [ -n "$_cp" ]; then
+      BUNDLE_ROOT="$_candidate"
+      BUNDLE_GHOST_BIN="$_ghost"
+      BUNDLE_CP_BIN="$_cp"
+      return 0
+    fi
   fi
   return 1
+}
+
+# Refuse bundles whose manifest lists absolute or parent-traversing paths.
+assert_safe_sums_paths() {
+  _sums="$1"
+  if awk '{ n=$NF; sub(/^\*/, "", n); sub(/^\.\//, "", n); if (n ~ /^\// || n ~ /(^|\/)\.\.(\/|$)/) bad=1 } END { exit bad ? 1 : 0 }' "$_sums"; then
+    return 0
+  fi
+  die "SHA256SUMS contains an absolute or '..' path -- refusing to install this bundle"
+}
+
+# Every required full-stack asset must be covered by SHA256SUMS, otherwise a
+# tampered bundle could drop an unlisted binary and still verify. The binary
+# names may be canonical (release-built archive) or platform-suffixed (a build
+# directory produced with a suffix), so the caller passes the resolved names.
+verify_required_sums() {
+  _sums="$1"
+  _ghost_name="${2:-ghost-link}"
+  _cp_name="${3:-control-plane}"
+  _missing=""
+  for _req in "$_ghost_name" "$_cp_name" "gui/dist/index.html"; do
+    if ! awk -v want="$_req" '{ n=$NF; sub(/^\*/, "", n); sub(/^\.\//, "", n); if (n==want) found=1 } END { exit found ? 0 : 1 }' "$_sums"; then
+      _missing="$_missing $_req"
+    fi
+  done
+  [ -z "$_missing" ] || die "SHA256SUMS does not cover required full-stack asset(s):${_missing} -- refusing to install"
 }
 
 # Verify every file listed in a bundle's SHA256SUMS (paths may start with
@@ -244,12 +308,16 @@ verify_sums() {
   _sums="$1"
   _root="$2"
   _count=0
+  assert_safe_sums_paths "$_sums"
   while IFS= read -r _line || [ -n "$_line" ]; do
     [ -n "$_line" ] || continue
     _hash="$(printf '%s\n' "$_line" | awk '{print $1}')"
     _name="$(printf '%s\n' "$_line" | awk '{ $1=""; sub(/^ +/, ""); print }')"
     _name="$(printf '%s\n' "$_name" | sed -e 's/^\*//' -e 's|^\./||')"
     [ -n "$_name" ] || continue
+    case "$_name" in
+      /*|*"/../"*|"..") die "SHA256SUMS contains an unsafe path: $_name" ;;
+    esac
     _path="${_root}/$_name"
     [ -f "$_path" ] || die "SHA256SUMS lists '${_name}' but it is missing from the bundle"
     _actual="$(sha256_of "$_path")"
@@ -261,25 +329,64 @@ verify_sums() {
   info "Verified ${_count} files against SHA256SUMS"
 }
 
+# Look up one exact basename in a SHA256SUMS file and print its hash.
+sum_entry_hash() {
+  _sums="$1"; _want="$2"
+  awk -v want="$_want" '
+    {
+      name=$NF
+      sub(/^\*/, "", name)
+      sub(/^\.\//, "", name)
+      if (name == want) { print $1; exit }
+    }' "$_sums"
+}
+
+# Verify an archive against an externally published checksum file before it is
+# extracted. Fails closed when the entry is missing or does not match.
+verify_external_sums() {
+  _sums="$1"; _archive="$2"
+  _name="$(basename "$_archive")"
+  _expected="$(sum_entry_hash "$_sums" "$_name")"
+  [ -n "$_expected" ] \
+    || die "$(basename "$_sums") has no checksum entry for ${_name} -- refusing to install an unverified bundle"
+  _actual="$(sha256_of "$_archive")"
+  [ "$_expected" = "$_actual" ] \
+    || die "full bundle checksum mismatch for ${_name}: expected ${_expected}, got ${_actual} -- refusing to install"
+  info "Full bundle checksum verified against $(basename "$_sums") (sha256:${_actual})"
+}
+
+# Refuse to extract archives containing absolute or parent-traversing paths.
+assert_safe_archive() {
+  _archive="$1"
+  case "$_archive" in
+    *.tar.gz | *.tgz) _list="$(tar -tzf "$_archive")" ;;
+    *.tar.xz) _list="$(tar -tJf "$_archive")" ;;
+    *) die "unsupported bundle archive '${_archive}' (use .tar.gz or .tar.xz)" ;;
+  esac
+  if printf '%s\n' "$_list" | grep -Eq '(^/|(^|/)\.\.(/|$))'; then
+    die "refusing to extract $(basename "$_archive"): it contains absolute or '..' paths"
+  fi
+}
+
 install_full_from_dir() {
   _root="$1"
-  [ -f "$_root/ghost-link" ] || die "full bundle is missing ghost-link in ${_root}"
-  [ -f "$_root/control-plane" ] || die "full bundle is missing control-plane in ${_root} (is this a CLI-only release asset?)"
+  [ -f "$BUNDLE_GHOST_BIN" ] || die "full bundle is missing ghost-link in ${_root}"
+  [ -f "$BUNDLE_CP_BIN" ] || die "full bundle is missing control-plane in ${_root} (is this a CLI-only release asset?)"
   [ -f "$_root/gui/dist/index.html" ] || die "full bundle is missing gui/dist/index.html in ${_root}"
 
-  if [ -f "$_root/SHA256SUMS" ]; then
-    verify_sums "$_root/SHA256SUMS" "$_root"
-  else
-    warn "bundle has no SHA256SUMS -- skipping checksum verification (local/build-produced bundle?)"
-  fi
+  _sums="$_root/SHA256SUMS"
+  [ -f "$_sums" ] \
+    || die "full bundle is missing SHA256SUMS in ${_root} -- refusing to install an unverified bundle"
+  verify_required_sums "$_sums" "$(basename "$BUNDLE_GHOST_BIN")" "$(basename "$BUNDLE_CP_BIN")"
+  verify_sums "$_sums" "$_root"
 
   mkdir -p "$INSTALL_DIR" 2>/dev/null \
     || die "could not create install directory '${INSTALL_DIR}'. Set GHOSTLINK_INSTALL_DIR to a writable directory and retry."
   [ -w "$INSTALL_DIR" ] \
     || die "install directory '${INSTALL_DIR}' is not writable. Set GHOSTLINK_INSTALL_DIR to a writable directory and retry (this script never uses sudo)."
 
-  cp "$_root/ghost-link" "$INSTALL_DIR/ghost-link"
-  cp "$_root/control-plane" "$INSTALL_DIR/control-plane"
+  cp "$BUNDLE_GHOST_BIN" "$INSTALL_DIR/ghost-link"
+  cp "$BUNDLE_CP_BIN" "$INSTALL_DIR/control-plane"
   chmod 755 "$INSTALL_DIR/ghost-link" "$INSTALL_DIR/control-plane"
   mkdir -p "$INSTALL_DIR/gui"
   cp -R "$_root/gui/." "$INSTALL_DIR/gui/"
@@ -609,7 +716,7 @@ install_cli_only() {
   fi
   info "Installing Ghostlink ${tag} (${asset_os}, ${arch_name})"
 
-  download_base="${GITHUB}/releases/download/${tag}"
+  download_base="${RELEASE_BASE}/${tag}"
   bin_url="${download_base}/${bin_asset}"
   sums_url="${download_base}/${sums_asset}"
 
@@ -677,10 +784,11 @@ install_cli_only() {
   info ""
   info "This installs the ghost-link binary only (CLI + OpenAI-compatible API"
   info "server) -- it does not include the Go control-plane gateway or the"
-  info "React GUI, which aren't published as standalone release assets. For"
-  info "the full browser GUI, use a full bundle with:"
+  info "React GUI. For the full browser GUI, use the published full bundle with:"
+  info "  sh install.sh --full"
+  info "or point it at a bundle you built or received:"
   info "  sh install.sh --full --bundle-dir <dir-with-ghost-link-and-control-plane>"
-  info "or build one with:"
+  info "Build one with (Rust, Go and Node.js required):"
   info "  bash scripts/release_bundle.sh ./artifacts/release unsigned"
   info "For the browser GUI from source, clone the repo and run"
   info "'docker compose up' or './launch.sh': ${GITHUB}#quick-start"
@@ -695,17 +803,28 @@ install_full() {
   _source=""
 
   if [ -n "$BUNDLE_DIR" ]; then
-    _source="$BUNDLE_DIR"
+    if ! resolve_bundle_root "$BUNDLE_DIR"; then
+      die "full bundle directory is missing a full stack (ghost-link, control-plane, gui/dist): $BUNDLE_DIR"
+    fi
+    _source="$BUNDLE_ROOT"
   elif [ -n "$BUNDLE_FILE" ] || [ -n "${GHOSTLINK_FULL_BUNDLE:-}" ]; then
     _archive="${BUNDLE_FILE:-${GHOSTLINK_FULL_BUNDLE}}"
     if [ -d "$_archive" ]; then
-      _source="$_archive"
+      if ! resolve_bundle_root "$_archive"; then
+        die "full bundle directory is missing a full stack (ghost-link, control-plane, gui/dist): $_archive"
+      fi
+      _source="$BUNDLE_ROOT"
     elif [ -f "$_archive" ]; then
       # Local file: extract in place (keep the real extension: .tar.xz is not .tar.gz).
       info "Using local full bundle ${_archive}..."
+      assert_safe_archive "$_archive"
       extract_bundle "$_archive" "${tmp_dir}/extracted"
-      _source="$(find_bundle_root "${tmp_dir}/extracted")" \
-        || die "full bundle archive does not contain ghost-link, control-plane and gui/dist"
+      if ! resolve_bundle_root "${tmp_dir}/extracted"; then
+        die "full bundle archive is missing a full stack (ghost-link, control-plane, gui/dist)"
+      fi
+      _source="$BUNDLE_ROOT"
+    else
+      die "full bundle file not found: $_archive"
     fi
   elif [ -n "$BUNDLE_URL" ]; then
     info "Downloading full bundle ${BUNDLE_URL}..."
@@ -715,16 +834,19 @@ install_full() {
     esac
     curl -fsSL -o "${tmp_dir}/bundle.${_archive_ext}" "$BUNDLE_URL" \
       || die "failed to download full bundle ${BUNDLE_URL}"
+    assert_safe_archive "${tmp_dir}/bundle.${_archive_ext}"
     extract_bundle "${tmp_dir}/bundle.${_archive_ext}" "${tmp_dir}/extracted"
-    _source="$(find_bundle_root "${tmp_dir}/extracted")" \
-      || die "full bundle archive does not contain ghost-link, control-plane and gui/dist"
+    if ! resolve_bundle_root "${tmp_dir}/extracted"; then
+      die "full bundle archive is missing a full stack (ghost-link, control-plane, gui/dist)"
+    fi
+    _source="$BUNDLE_ROOT"
   else
-    # No local bundle: try a full-stack asset attached to the release.
+    # No local bundle: use the published full-stack assets for this release.
     if [ "$VERSION" = "latest" ]; then
       info "Looking up the latest Ghostlink release..."
       release_json="$(curl -fsSL "${API}/releases/latest")" \
         || die "failed to query ${API}/releases/latest -- check your network connection"
-      tag="$(printf '%s' "$release_json" | grep '\"tag_name\"' | head -1 | sed 's/.*\"tag_name\": *\"//; s/\".*//')"
+      tag="$(printf '%s' "$release_json" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)"
       [ -n "$tag" ] || die "could not determine the latest release tag from the GitHub API response"
     else
       tag="$VERSION"
@@ -733,25 +855,43 @@ install_full() {
 
     _downloaded=""
     for _ext in tar.gz tar.xz; do
-      _url="${GITHUB}/releases/download/${tag}/ghostlink-full-${asset_os}${arch_suffix}.${_ext}"
-      if curl -fsSL -o "${tmp_dir}/full.${_ext}" "$_url" 2>/dev/null; then
-        _downloaded="${tmp_dir}/full.${_ext}"
+      _url="${RELEASE_BASE}/${tag}/${full_basename}.${_ext}"
+      # Name the temp file after the published asset so verify_external_sums
+      # can look up the matching entry in SHA256SUMS-full-<platform>.
+      if curl -fsSL -o "${tmp_dir}/${full_basename}.${_ext}" "$_url" 2>/dev/null; then
+        _downloaded="${tmp_dir}/${full_basename}.${_ext}"
         break
       fi
     done
 
+    _sums_downloaded=""
+    _sums_url="${RELEASE_BASE}/${tag}/${full_sums_asset}"
+    if curl -fsSL -o "${tmp_dir}/full-sums" "$_sums_url" 2>/dev/null; then
+      _sums_downloaded="${tmp_dir}/full-sums"
+    fi
+
     if [ -z "$_downloaded" ]; then
-      die "this release does not publish a full-stack bundle (ghostlink-full-${asset_os}${arch_suffix}.tar.gz/.tar.xz).
-Published release assets are CLI-only: ${bin_asset}, ${sums_asset} and sbom.spdx.json.
+      die "this release does not publish a full-stack bundle ($full_basename.tar.gz/.tar.xz).
+Published assets for this tag are CLI-only: ${bin_asset}, ${sums_asset} and sbom.spdx.json.
 Build a full bundle with:
   bash scripts/release_bundle.sh ./artifacts/release unsigned
 then install it with:
   sh install.sh --full --bundle-dir ./artifacts/release
 (or point GHOSTLINK_FULL_BUNDLE / --bundle-file at that archive). Full mode needs Rust, Go and Node.js for that build."
     fi
+    if [ -z "$_sums_downloaded" ]; then
+      die "the full-stack bundle is published but ${full_sums_asset} is missing from release ${tag} -- refusing to install an unverified bundle."
+    fi
+
+    # Two-layer verification: the archive against the published checksum file,
+    # then every file in the bundle against its internal SHA256SUMS.
+    verify_external_sums "$_sums_downloaded" "$_downloaded"
+    assert_safe_archive "$_downloaded"
     extract_bundle "$_downloaded" "${tmp_dir}/extracted"
-    _source="$(find_bundle_root "${tmp_dir}/extracted")" \
-      || die "full bundle archive does not contain ghost-link, control-plane and gui/dist"
+    if ! resolve_bundle_root "${tmp_dir}/extracted"; then
+      die "full bundle archive is missing a full stack (ghost-link, control-plane, gui/dist)"
+    fi
+    _source="$BUNDLE_ROOT"
   fi
 
   info "Using full bundle: ${_source}"
