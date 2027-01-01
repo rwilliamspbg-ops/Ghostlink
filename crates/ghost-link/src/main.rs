@@ -6,6 +6,9 @@
 //! - `dashboard` - Display ASCII cluster dashboard
 
 use crate::inference_engine::InferenceEngine;
+use crate::placement_policy::{
+    DistributedDoctorInput, DoctorPeer, ModelDoctorInput, TlsDoctorInput,
+};
 use crate::runtime::Runtime;
 use anyhow::Result;
 use ghostlink_core::api_response_cache::ApiResponseCache;
@@ -466,6 +469,32 @@ struct DoctorOptions {
     json_out: Option<PathBuf>,
     network_probe: bool,
     network_target: String,
+    /// `doctor --distributed`: include the W3b placement/distribution report.
+    distributed: bool,
+    /// `--model <gguf>`: model-specific split/fit/recommendation.
+    model: Option<PathBuf>,
+    /// `--distribution-mode <off|auto|forced>`: overrides settings for the
+    /// distributed report (CLI wins, for diagnostics/tests).
+    distribution_mode: Option<placement_policy::DistributionMode>,
+    /// `--settings <path>`: settings.json to read (default: settings_path()).
+    settings: Option<PathBuf>,
+    /// `--backend-url <url>`: live backend for /api/settings and
+    /// /api/cluster/topology (default http://127.0.0.1:8003).
+    backend_url: Option<String>,
+    /// `--peer <id:vram,ram[:build]>`: fixture peers instead of a live backend.
+    peers: Vec<String>,
+    /// `--ngl <n>`: override effective -ngl for the report.
+    ngl: Option<i32>,
+    /// `--ctx <n>`: override context length for the report.
+    ctx: Option<u32>,
+    /// `--kv-dtype <f16|f32|q8_0>`: KV dtype for the plan.
+    kv_dtype: placement_plan::KvDtype,
+    /// `--local-build-id <id>`: override this host's llama.cpp build id.
+    local_build_id: Option<String>,
+    /// `--local-vram <gb>`: override reported local VRAM (fixtures/CI).
+    local_vram: Option<f32>,
+    /// `--local-ram <gb>`: override reported local system RAM (fixtures/CI).
+    local_ram: Option<f32>,
 }
 
 fn execute_command(command: CliCommand) -> Result<()> {
@@ -773,53 +802,112 @@ where
     let mut json_out = None;
     let mut network_probe = false;
     let mut network_target = "127.0.0.1:8003".to_string();
+    let mut distributed = false;
+    let mut model = None;
+    let mut distribution_mode = None;
+    let mut settings = None;
+    let mut backend_url = None;
+    let mut peers = Vec::new();
+    let mut ngl = None;
+    let mut ctx = None;
+    let mut kv_dtype = placement_plan::KvDtype::F16;
+    let mut local_build_id = None;
+    let mut local_vram = None;
+    let mut local_ram = None;
 
     let mut iter = args.peekable();
     while let Some(arg) = iter.next() {
-        match arg.as_str() {
+        let (flag, inline) = match arg.split_once('=') {
+            Some((flag, value)) if flag.starts_with("--") => {
+                (flag.to_string(), Some(value.to_string()))
+            }
+            _ => (arg.clone(), None),
+        };
+        let mut take_value = |name: &str| -> Result<String> {
+            if let Some(value) = inline.clone() {
+                if value.trim().is_empty() {
+                    anyhow::bail!("--{name} requires a non-empty value");
+                }
+                Ok(value)
+            } else {
+                iter.next()
+                    .ok_or_else(|| anyhow::anyhow!("--{name} requires a value"))
+            }
+        };
+        match flag.as_str() {
             "--strict" => strict = true,
             "--network-probe" => network_probe = true,
-            "--json" => {
-                let Some(path) = iter.next() else {
-                    anyhow::bail!("--json requires a file path");
-                };
-                if path.trim().is_empty() {
-                    anyhow::bail!("--json requires a non-empty file path");
-                }
-                json_out = Some(PathBuf::from(path));
+            "--distributed" => distributed = true,
+            "--json" => json_out = Some(PathBuf::from(take_value("json")?)),
+            "--network-target" => network_target = take_value("network-target")?,
+            "--model" => model = Some(PathBuf::from(take_value("model")?)),
+            "--distribution-mode" => {
+                let raw = take_value("distribution-mode")?;
+                distribution_mode = Some(
+                    placement_policy::DistributionMode::parse(&raw)
+                        .map_err(|message| anyhow::anyhow!("{message}"))?,
+                );
             }
-            "--network-target" => {
-                let Some(target) = iter.next() else {
-                    anyhow::bail!("--network-target requires a host:port value");
-                };
-                if target.trim().is_empty() {
-                    anyhow::bail!("--network-target requires a non-empty host:port value");
-                }
-                network_target = target;
+            "--settings" => settings = Some(PathBuf::from(take_value("settings")?)),
+            "--backend-url" => backend_url = Some(take_value("backend-url")?),
+            "--peer" => peers.push(take_value("peer")?),
+            "--ngl" => {
+                ngl = Some(
+                    take_value("ngl")?
+                        .parse::<i32>()
+                        .map_err(|_| anyhow::anyhow!("--ngl requires an integer"))?,
+                );
             }
-            _ if arg.starts_with("--json=") => {
-                let value = arg.trim_start_matches("--json=");
-                if value.trim().is_empty() {
-                    anyhow::bail!("--json requires a non-empty file path");
-                }
-                json_out = Some(PathBuf::from(value));
+            "--ctx" => {
+                ctx = Some(
+                    take_value("ctx")?
+                        .parse::<u32>()
+                        .map_err(|_| anyhow::anyhow!("--ctx requires a token count"))?,
+                );
             }
-            _ if arg.starts_with("--network-target=") => {
-                let value = arg.trim_start_matches("--network-target=");
-                if value.trim().is_empty() {
-                    anyhow::bail!("--network-target requires a non-empty host:port value");
-                }
-                network_target = value.to_string();
+            "--kv-dtype" => {
+                kv_dtype = placement_plan::KvDtype::parse(&take_value("kv-dtype")?)
+                    .map_err(|message| anyhow::anyhow!("{message}"))?;
             }
-            _ => anyhow::bail!("unknown doctor option: {}", arg),
+            "--local-build-id" => local_build_id = Some(take_value("local-build-id")?),
+            "--local-vram" => {
+                local_vram = Some(
+                    take_value("local-vram")?
+                        .parse::<f32>()
+                        .map_err(|_| anyhow::anyhow!("--local-vram requires GB (e.g. 24)"))?,
+                );
+            }
+            "--local-ram" => {
+                local_ram = Some(
+                    take_value("local-ram")?
+                        .parse::<f32>()
+                        .map_err(|_| anyhow::anyhow!("--local-ram requires GB (e.g. 64)"))?,
+                );
+            }
+            _ => anyhow::bail!("unknown doctor option: {arg}"),
         }
     }
 
+    if ctx == Some(0) {
+        anyhow::bail!("--ctx must be a positive token count");
+    }
     Ok(DoctorOptions {
         strict,
         json_out,
         network_probe,
         network_target,
+        distributed,
+        model,
+        distribution_mode,
+        settings,
+        backend_url,
+        peers,
+        ngl,
+        ctx,
+        kv_dtype,
+        local_build_id,
+        local_vram,
+        local_ram,
     })
 }
 
@@ -1262,6 +1350,9 @@ fn print_usage() {
     eprintln!(
         "  doctor [--strict] [--json <path>] [--network-probe] [--network-target <host:port>] - Run unified troubleshooting checks"
     );
+    eprintln!(
+        "  doctor --distributed [--model <gguf>] [--distribution-mode off|auto|forced] [-settings <path>] [--backend-url <url>] [--peer id:vram,ram[:build]]... [-ngl N] [--ctx N] [--kv-dtype D] [--local-build-id ID] - Placement policy/distribution report (no --model: cluster readiness only)"
+    );
     eprintln!("  dashboard - Display ASCII cluster dashboard");
     eprintln!(
         "  cluster-start [node_count] [base_port] - Start local discovery listeners and run a quick join/reply validation"
@@ -1300,6 +1391,9 @@ fn print_help() {
     println!(
         "  doctor [--strict] [--json <path>] [--network-probe] [--network-target <host:port>] - Run unified troubleshooting checks"
     );
+    println!(
+        "  doctor --distributed [--model <gguf>] [--distribution-mode off|auto|forced] [--settings <path>] [--backend-url <url>] [--peer id:vram,ram[:build]]... [--ngl N] [--ctx N] [--kv-dtype D] [--local-build-id ID] - Placement policy/distribution report (no --model: cluster readiness only)"
+    );
     println!("  dashboard - Display ASCII cluster dashboard");
     println!(
         "  cluster-start [node_count] [base_port] - Start local discovery listeners and run a quick join/reply validation"
@@ -1327,6 +1421,8 @@ fn print_help() {
     println!("  $ ghost-link doctor --strict");
     println!("  $ ghost-link doctor --strict --json ./tmp/doctor-report.json");
     println!("  $ ghost-link doctor --network-probe --network-target 127.0.0.1:8003");
+    println!("  $ ghost-link doctor --distributed --model models/q4.gguf --distribution-mode auto");
+    println!("  $ ghost-link doctor --distributed --peer gpu-b:24,64 --peer gpu-c:24,64 --local-build-id 1234567890 --model models/q4.gguf");
     println!("  $ ghost-link dashboard");
     println!("  $ ghost-link cluster-start 3 46000");
     println!("  $ ghost-link --config ./ghostlink.toml flow");
@@ -2372,6 +2468,16 @@ struct RuntimeSettings {
     /// threshold will return a hard load error rather than warning and falling back to single-node.
     #[serde(default)]
     require_cluster_offload: bool,
+    /// Placement policy: `off` | `auto` | `forced`. `null`/absent (the default,
+    /// and every pre-existing settings.json) preserves the legacy
+    /// `distributed_inference` / `require_cluster_offload` semantics exactly.
+    /// See `placement_policy` for the precedence table and safety rules.
+    /// `off` wins over `require_cluster_offload`; `auto` keeps a fitting model
+    /// single-node unless offload is explicitly required; `forced` fails closed
+    /// when no valid split exists. When set, this field supersedes
+    /// `distributed_inference` as the distribution gate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    distribution_mode: Option<placement_policy::DistributionMode>,
 
     // -- Model-load performance tuning (GUI "Model Performance" section) --
     //
@@ -2570,6 +2676,7 @@ impl Default for RuntimeSettings {
             rpc_require_admission: true,
             rpc_allow_unknown_build_id: false,
             require_cluster_offload: false,
+            distribution_mode: None,
             ngl_auto: true,
             ctx_size_auto: true,
             threads_auto: true,
@@ -7574,6 +7681,148 @@ fn start_openai_api_server(port: u16, host: &str) -> Result<()> {
             requested_model.clone()
         };
 
+        // Model size (weights only) for the placement policy. Moved here so
+        // the policy sees the same number the loader would use; the async block
+        // below no longer recomputes it.
+        let model_size_gb = {
+            let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+            if let Ok(p) = native_engine::NativeEngineClient::resolve_model_path(&selected_model) {
+                candidates.push(p);
+            }
+            if let Ok(entries) = fs::read_dir("models") {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    let stem = std::path::Path::new(&name)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("");
+                    if stem.eq_ignore_ascii_case(&selected_model) {
+                        candidates.push(entry.path());
+                    }
+                }
+            }
+            candidates
+                .into_iter()
+                .find_map(|p| fs::metadata(p).ok())
+                .map(|m| m.len() as f32 / (1024.0 * 1024.0 * 1024.0))
+                .unwrap_or(0.0)
+        };
+
+        // W3b placement-policy gate. With `distribution_mode` absent this is
+        // the legacy path and the load block below is unchanged; with a mode
+        // set, the decision (single-node / distributed / fail closed) gates
+        // whether the distributed path runs at all.
+        #[allow(clippy::large_enum_variant)] // the Decided variant carries the JSON plan by value
+        enum LoadPolicy {
+            Legacy {
+                distributed: bool,
+                require_offload: bool,
+            },
+            Decided(placement_policy::PlacementDecision),
+        }
+
+        let load_policy: LoadPolicy = {
+            let backend = lock_state(&state);
+            let mode = backend.settings.distribution_mode;
+            let require_offload = backend.settings.require_cluster_offload
+                || std::env::var("GHOSTLINK_REQUIRE_CLUSTER_OFFLOAD")
+                    .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                    .unwrap_or(false);
+            match mode {
+                None => LoadPolicy::Legacy {
+                    distributed: backend.settings.distributed_inference,
+                    require_offload,
+                },
+                Some(mode) => {
+                    let peers = if matches!(
+                        mode,
+                        placement_policy::DistributionMode::Auto
+                            | placement_policy::DistributionMode::Forced
+                    ) {
+                        let local_build_id =
+                            native_engine::NativeEngineClient::get_llama_build_id();
+                        let allow_unknown_build_id = backend.settings.rpc_allow_unknown_build_id
+                            || std::env::var("GHOSTLINK_RPC_ALLOW_UNKNOWN_BUILD_ID")
+                                .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+                                .unwrap_or(false);
+                        if allow_unknown_build_id {
+                            rpc_cluster::discover_rpc_peers_with_policy(
+                                &backend.cluster,
+                                &backend.local_node_id,
+                                local_build_id.as_deref(),
+                                true,
+                            )
+                        } else {
+                            rpc_cluster::discover_rpc_peers(
+                                &backend.cluster,
+                                &backend.local_node_id,
+                                local_build_id.as_deref(),
+                            )
+                        }
+                    } else {
+                        Vec::new()
+                    };
+                    let local_metrics = backend.cluster.get_metrics(&backend.local_node_id);
+                    let local_vram = local_metrics.as_ref().map(|m| m.vram_gb).unwrap_or(0.0);
+                    let local_system_memory = local_metrics
+                        .as_ref()
+                        .map(|m| m.system_memory_gb)
+                        .unwrap_or(0.0);
+                    let peer_inputs: Vec<placement_policy::PlacementPeer> = peers
+                        .into_iter()
+                        .map(|peer| placement_policy::PlacementPeer {
+                            node_id: peer.node_id,
+                            vram_gb: peer.vram_gb,
+                            system_memory_gb: peer.system_memory_gb,
+                            rpc_port: Some(peer.addr.port()),
+                            // discover_rpc_peers(_with_policy) already applied
+                            // the build-fingerprint policy; secret admission is
+                            // applied below, best-effort, as before.
+                            build_ok: true,
+                            admitted: true,
+                        })
+                        .collect();
+                    LoadPolicy::Decided(placement_policy::decide_load_policy(
+                        mode,
+                        backend.settings.distributed_inference,
+                        require_offload,
+                        model_size_gb,
+                        local_vram,
+                        local_system_memory,
+                        native_engine::NativeEngineClient::running_ctx_size(),
+                        backend.settings.ngl,
+                        peer_inputs,
+                    ))
+                }
+            }
+        };
+
+        let (distributed_requested, effective_require_offload, allowed_peer_ids, policy_failure) =
+            match &load_policy {
+                LoadPolicy::Legacy {
+                    distributed,
+                    require_offload,
+                } => (*distributed, *require_offload, None, None),
+                LoadPolicy::Decided(decision) => {
+                    let requested = matches!(
+                        decision.outcome,
+                        placement_policy::PlacementOutcome::Distributed
+                    );
+                    let allowed = if requested {
+                        Some(decision.usable_peer_ids.clone())
+                    } else {
+                        None
+                    };
+                    let failure =
+                        if matches!(decision.outcome, placement_policy::PlacementOutcome::Fail) {
+                            Some(decision.clone())
+                        } else {
+                            None
+                        };
+                    (requested, requested, allowed, failure)
+                }
+            };
+
         // Distributed-inference RPC peer discovery + rpc_shared_secret
         // admission (see `rpc_cluster` module docs). Computed here, before
         // the main state lock below, since `rpc_cluster::admit_via_secret`
@@ -7600,7 +7849,7 @@ fn start_openai_api_server(port: u16, host: &str) -> Result<()> {
                 use_rpc_tls,
             ) = {
                 let backend = lock_state(&state);
-                if backend.settings.distributed_inference {
+                if distributed_requested {
                     let local_build_id = native_engine::NativeEngineClient::get_llama_build_id();
                     let allow_unknown_build_id = backend.settings.rpc_allow_unknown_build_id
                         || std::env::var("GHOSTLINK_RPC_ALLOW_UNKNOWN_BUILD_ID")
@@ -7620,6 +7869,15 @@ fn start_openai_api_server(port: u16, host: &str) -> Result<()> {
                             local_build_id.as_deref(),
                         )
                     };
+                    // With an explicit mode, use exactly the peer set the
+                    // policy admitted (the same ids it split for).
+                    let peers: Vec<rpc_cluster::RpcPeer> = match &allowed_peer_ids {
+                        Some(allowed) => peers
+                            .into_iter()
+                            .filter(|peer| allowed.contains(&peer.node_id))
+                            .collect(),
+                        None => peers,
+                    };
                     let local_metrics = backend.cluster.get_metrics(&backend.local_node_id);
                     let local_vram = local_metrics.as_ref().map(|m| m.vram_gb).unwrap_or(0.0);
                     let local_system_memory = local_metrics
@@ -7627,47 +7885,19 @@ fn start_openai_api_server(port: u16, host: &str) -> Result<()> {
                         .map(|m| m.system_memory_gb)
                         .unwrap_or(0.0);
                     let effective_ngl = backend.settings.ngl;
-                    let require_offload = backend.settings.require_cluster_offload
-                        || std::env::var("GHOSTLINK_REQUIRE_CLUSTER_OFFLOAD")
-                            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-                            .unwrap_or(false);
                     (
                         peers,
                         local_vram,
                         local_system_memory,
                         backend.settings.rpc_shared_secret.clone(),
                         effective_ngl,
-                        require_offload,
+                        effective_require_offload,
                         backend.settings.enable_rpc_tls,
                     )
                 } else {
                     (Vec::new(), 0.0, 0.0, String::new(), -1, false, false)
                 }
             }; // <-- short-lived discovery lock dropped here, before any .await
-
-            let model_size_gb = {
-                let mut candidates: Vec<std::path::PathBuf> = Vec::new();
-                if let Ok(p) = native_engine::NativeEngineClient::resolve_model_path(&selected_model) {
-                    candidates.push(p);
-                }
-                if let Ok(entries) = fs::read_dir("models") {
-                    for entry in entries.flatten() {
-                        let name = entry.file_name();
-                        let stem = std::path::Path::new(&name)
-                            .file_stem()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("");
-                        if stem.eq_ignore_ascii_case(&selected_model) {
-                            candidates.push(entry.path());
-                        }
-                    }
-                }
-                candidates
-                    .into_iter()
-                    .find_map(|p| fs::metadata(p).ok())
-                    .map(|m| m.len() as f32 / (1024.0 * 1024.0 * 1024.0))
-                    .unwrap_or(0.0)
-            };
 
             let mut peers = peers;
             // Weights + KV + headroom, not weights alone. The old test was
@@ -7877,6 +8107,20 @@ fn start_openai_api_server(port: u16, host: &str) -> Result<()> {
         }
         .instrument(tracing::info_span!("rpc_peer_discovery_and_admission"))
         .await;
+
+        // Fail closed on an explicit policy decision (forced/auto-infeasible or
+        // legacy require_offload with no valid split). The model is not loaded.
+        if let Some(decision) = policy_failure {
+            tracing::error!(
+                "placement policy rejected distributed inference: {} ({})",
+                decision.reason,
+                decision.detail
+            );
+            return Json(serde_json::json!({
+                "error": decision.detail,
+                "placement_policy": decision.to_json(),
+            }));
+        }
 
         if let Some(err) = rpc_tls_plan_error {
             // Fail closed: every peer's TLS client proxy failed. Never fall
@@ -14932,6 +15176,7 @@ enum DoctorStatus {
     Pass,
     Warn,
     Fail,
+    Skip,
 }
 
 impl DoctorStatus {
@@ -14940,6 +15185,7 @@ impl DoctorStatus {
             Self::Pass => "PASS",
             Self::Warn => "WARN",
             Self::Fail => "FAIL",
+            Self::Skip => "SKIP",
         }
     }
 }
@@ -15131,6 +15377,8 @@ fn write_doctor_report_json(
     pass_count: usize,
     warn_count: usize,
     fail_count: usize,
+    skip_count: usize,
+    distributed: Option<&serde_json::Value>,
 ) -> Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -15170,13 +15418,19 @@ fn write_doctor_report_json(
         .collect::<Vec<_>>()
         .join(",");
 
+    let distributed_json = match distributed {
+        Some(value) => serde_json::to_string(value).unwrap_or_else(|_| "null".to_string()),
+        None => "null".to_string(),
+    };
     let payload = format!(
         "{{
-  \"summary\": {{\"pass\": {}, \"warn\": {}, \"fail\": {}}},
-  \"checks\": [{}]
+  \"summary\": {{\"pass\": {}, \"warn\": {}, \"fail\": {}, \"skip\": {}}},
+  \"checks\": [{}],
+
+  \"distributed\": {}
 }}
 ",
-        pass_count, warn_count, fail_count, checks_json
+        pass_count, warn_count, fail_count, skip_count, checks_json, distributed_json
     );
 
     fs::write(path, payload).map_err(|err| {
@@ -15336,6 +15590,352 @@ fn run_optional_network_probe(target: &str, checks: &mut Vec<DoctorCheck>) {
             )),
         ),
     }
+}
+
+// ---------------------------------------------------------------- distributed doctor
+
+#[derive(Debug, Default, Clone)]
+struct DoctorSettings {
+    distribution_mode: Option<placement_policy::DistributionMode>,
+    distributed_inference: bool,
+    require_cluster_offload: bool,
+    ngl: i32,
+    ctx_size: usize,
+    enable_rpc_tls: bool,
+    rpc_shared_secret_set: bool,
+    rpc_require_admission: bool,
+    rpc_allowed_peers_empty: bool,
+    rpc_allow_unknown_build_id: bool,
+    contribute_compute: bool,
+    rpc_port: Option<u16>,
+    notes: Vec<String>,
+}
+
+fn json_str<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    value.get(key).and_then(|value| value.as_str())
+}
+
+fn json_bool(value: &serde_json::Value, key: &str) -> bool {
+    value
+        .get(key)
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false)
+}
+
+fn json_i64(value: &serde_json::Value, key: &str) -> Option<i64> {
+    value.get(key).and_then(|value| value.as_i64())
+}
+
+fn extract_doctor_settings(settings: &serde_json::Value) -> DoctorSettings {
+    let mut out = DoctorSettings {
+        ngl: json_i64(settings, "ngl").unwrap_or(-1) as i32,
+        ctx_size: json_i64(settings, "ctx_size").unwrap_or(4096) as usize,
+        enable_rpc_tls: json_bool(settings, "enable_rpc_tls"),
+        rpc_shared_secret_set: settings
+            .get("rpc_shared_secret")
+            .and_then(|value| value.as_str())
+            .map(|value| !value.is_empty())
+            .unwrap_or(false),
+        rpc_require_admission: json_bool(settings, "rpc_require_admission"),
+        rpc_allow_unknown_build_id: json_bool(settings, "rpc_allow_unknown_build_id"),
+        contribute_compute: json_bool(settings, "contribute_compute"),
+        rpc_port: json_i64(settings, "rpc_port").map(|port| port as u16),
+        ..DoctorSettings::default()
+    };
+    if let Some(raw) = json_str(settings, "distribution_mode") {
+        match placement_policy::DistributionMode::parse(raw) {
+            Ok(mode) => out.distribution_mode = Some(mode),
+            Err(err) => out
+                .notes
+                .push(format!("ignoring invalid distribution_mode: {err}")),
+        }
+    }
+    // Absent rpc_allowed_peers means the historical default: allow all.
+    out.rpc_allowed_peers_empty = settings
+        .get("rpc_allowed_peers")
+        .and_then(|value| value.as_array())
+        .map(|items| items.is_empty())
+        .unwrap_or(true);
+    out
+}
+
+fn load_doctor_settings(path: &Path) -> DoctorSettings {
+    match fs::read_to_string(path) {
+        Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
+            Ok(value) => extract_doctor_settings(&value),
+            Err(err) => DoctorSettings {
+                notes: vec![format!(
+                    "cannot parse {} as JSON ({err}); using defaults",
+                    path.display()
+                )],
+                ..DoctorSettings::default()
+            },
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => DoctorSettings {
+            notes: vec![format!("{} not found; using defaults", path.display())],
+            ..DoctorSettings::default()
+        },
+        Err(err) => DoctorSettings {
+            notes: vec![format!(
+                "cannot read {}: {err}; using defaults",
+                path.display()
+            )],
+            ..DoctorSettings::default()
+        },
+    }
+}
+
+fn http_get_json(url: &str, timeout_ms: u16) -> Option<serde_json::Value> {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_millis(timeout_ms as u64))
+        .build()
+        .ok()?;
+    let response = client
+        .get(url)
+        .timeout(Duration::from_millis(timeout_ms as u64))
+        .send()
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    response.json().ok()
+}
+
+/// Map a live `/api/cluster/topology` payload to doctor peers, skipping the
+/// coordinator node (its `role` is "coordinator").
+fn peers_from_topology(value: &serde_json::Value) -> Vec<DoctorPeer> {
+    let Some(nodes) = value.get("nodes").and_then(|nodes| nodes.as_array()) else {
+        return Vec::new();
+    };
+    nodes
+        .iter()
+        .filter(|node| node.get("role").and_then(|role| role.as_str()) != Some("coordinator"))
+        .filter_map(|node| {
+            let node_id = node.get("id")?.as_str()?.to_string();
+            let port = node
+                .get("rpc_port")
+                .and_then(|value| value.as_u64())
+                .map(|port| port as u16);
+            let ip = node.get("ip_address").and_then(|value| value.as_str());
+            let addr = match (ip, port) {
+                (Some(ip), Some(port)) => Some(format!("{ip}:{port}")),
+                _ => None,
+            };
+            Some(DoctorPeer {
+                node_id,
+                addr,
+                vram_gb: node
+                    .get("vram_gb")
+                    .and_then(|value| value.as_f64())
+                    .unwrap_or(0.0) as f32,
+                system_memory_gb: node
+                    .get("system_memory_gb")
+                    .and_then(|value| value.as_f64())
+                    .unwrap_or(0.0) as f32,
+                rpc_port: port,
+                build_id_status: node
+                    .get("build_id_status")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("unknown")
+                    .to_string(),
+                secret_status: node
+                    .get("secret_status")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("n/a")
+                    .to_string(),
+                allowlist_status: node
+                    .get("allowlist_status")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("n/a")
+                    .to_string(),
+                active: node
+                    .get("status")
+                    .and_then(|value| value.as_str())
+                    .map(|status| status.eq_ignore_ascii_case("active"))
+                    .unwrap_or(false),
+                contribute_compute: node
+                    .get("contribute_compute")
+                    .and_then(|value| value.as_bool())
+                    .unwrap_or(false),
+                excluded_reason: node
+                    .get("excluded_reason")
+                    .and_then(|value| value.as_str())
+                    .map(str::to_string),
+            })
+        })
+        .collect()
+}
+
+/// Local contribution health from the live topology, when the coordinator node
+/// advertises an RPC port and a supervisor status. `None` = unknown/no supervisor.
+fn local_contribution_health(topology: Option<&serde_json::Value>) -> Option<bool> {
+    let nodes = topology?.get("nodes")?.as_array()?;
+    let local = nodes
+        .iter()
+        .find(|node| node.get("role").and_then(|role| role.as_str()) == Some("coordinator"))?;
+    local.get("rpc_port").and_then(|value| value.as_u64())?;
+    match local
+        .get("rpc_child_status")
+        .and_then(|value| value.as_str())
+    {
+        Some("running") => Some(true),
+        Some("stopped") => Some(false),
+        _ => None,
+    }
+}
+
+fn peers_from_fixtures(specs: &[String], local_build_id: Option<&str>) -> Result<Vec<DoctorPeer>> {
+    let mut peers = Vec::new();
+    for spec in specs {
+        let node = placement_plan::parse_peer_spec(spec)
+            .map_err(|err| anyhow::anyhow!("invalid --peer {spec}: {err}"))?;
+        let build_status = match (local_build_id, node.rpc_build_id.as_deref()) {
+            (Some(local), Some(remote)) if local == remote => "match",
+            (Some(_), Some(_)) => "mismatch",
+            _ => "unknown",
+        };
+        peers.push(DoctorPeer {
+            node_id: node.id,
+            addr: Some("127.0.0.1:50052".to_string()),
+            vram_gb: node.vram_gb,
+            system_memory_gb: node.system_memory_gb,
+            rpc_port: Some(50052),
+            build_id_status: build_status.to_string(),
+            secret_status: "n/a".to_string(),
+            allowlist_status: "n/a".to_string(),
+            active: true,
+            contribute_compute: true,
+            excluded_reason: None,
+        });
+    }
+    Ok(peers)
+}
+
+fn collect_distributed_doctor_input(options: &DoctorOptions) -> Result<DistributedDoctorInput> {
+    let settings_path = options.settings.clone().unwrap_or_else(settings_path);
+    let file_settings = load_doctor_settings(&settings_path);
+
+    let backend_url = options
+        .backend_url
+        .clone()
+        .unwrap_or_else(|| "http://127.0.0.1:8003".to_string());
+    let mut backend_settings: Option<DoctorSettings> = None;
+    let mut topology: Option<serde_json::Value> = None;
+    let mut backend_notes: Vec<String> = Vec::new();
+
+    if options.peers.is_empty() {
+        let base = backend_url.trim_end_matches('/');
+        let settings_url = format!("{base}/api/settings");
+        let topology_url = format!("{base}/api/cluster/topology");
+        match http_get_json(&settings_url, 800) {
+            Some(value) => backend_settings = Some(extract_doctor_settings(&value)),
+            None => backend_notes.push(format!(
+                "no settings from {settings_url}; using {}",
+                settings_path.display()
+            )),
+        }
+        match http_get_json(&topology_url, 800) {
+            Some(value) => topology = Some(value),
+            None => backend_notes.push(format!(
+                "no cluster topology from {topology_url}; peers are empty unless --peer is given"
+            )),
+        }
+    }
+
+    let (mut settings, mut notes) = match &backend_settings {
+        Some(backend) => (backend.clone(), {
+            let mut notes = file_settings.notes.clone();
+            notes.extend(backend_notes.iter().cloned());
+            notes
+        }),
+        None => (file_settings.clone(), backend_notes.clone()),
+    };
+
+    if let Some(mode) = options.distribution_mode {
+        settings.distribution_mode = Some(mode);
+    }
+    if let Some(ngl) = options.ngl {
+        settings.ngl = ngl;
+    }
+    if let Some(ctx) = options.ctx {
+        settings.ctx_size = ctx as usize;
+    }
+    if settings.distribution_mode.is_none() && options.distribution_mode.is_none() {
+        // Absent means legacy; make that explicit in the report notes.
+        notes.push(
+            "distribution_mode not set: using legacy distributed_inference/require_cluster_offload semantics"
+                .to_string(),
+        );
+    }
+
+    let local_build_id = options
+        .local_build_id
+        .clone()
+        .or_else(native_engine::NativeEngineClient::get_llama_build_id);
+    if local_build_id.is_none()
+        && options
+            .peers
+            .iter()
+            .any(|spec| spec.matches(':').count() > 2)
+    {
+        notes.push(
+            "local llama.cpp build id unknown and a peer build was supplied: that peer is              build-unknown (pass --local-build-id or run against a live backend to compare)"
+                .to_string(),
+        );
+    }
+
+    let peers = if !options.peers.is_empty() {
+        peers_from_fixtures(&options.peers, local_build_id.as_deref())?
+    } else if let Some(topology) = topology.as_ref() {
+        peers_from_topology(topology)
+    } else {
+        Vec::new()
+    };
+
+    let model = options.model.as_ref().map(|path| ModelDoctorInput {
+        size_gb: fs::metadata(path)
+            .map(|meta| meta.len() as f32 / (1024.0 * 1024.0 * 1024.0))
+            .unwrap_or(0.0),
+        path: path.clone(),
+        parsed_override: None,
+    });
+
+    let profile = detect_runtime_profile("doctor-distributed");
+    let local_vram_gb = options.local_vram.unwrap_or(profile.node_resources.vram_gb);
+    let local_system_memory_gb = options
+        .local_ram
+        .unwrap_or(profile.node_resources.system_memory_gb);
+    let local_rpc_port = if settings.contribute_compute {
+        settings.rpc_port
+    } else {
+        None
+    };
+
+    Ok(DistributedDoctorInput {
+        mode: options.distribution_mode,
+        settings_mode: settings.distribution_mode,
+        distributed_inference: settings.distributed_inference,
+        require_cluster_offload: settings.require_cluster_offload,
+        ngl: options.ngl.unwrap_or(settings.ngl),
+        ctx_tokens: options.ctx.unwrap_or(settings.ctx_size as u32).max(1),
+        kv_dtype: options.kv_dtype,
+        model,
+        local_vram_gb,
+        local_system_memory_gb,
+        peers,
+        tls: TlsDoctorInput {
+            enable_rpc_tls: settings.enable_rpc_tls,
+            rpc_shared_secret_configured: settings.rpc_shared_secret_set,
+            rpc_require_admission: settings.rpc_require_admission,
+            rpc_allowed_peers_empty: settings.rpc_allowed_peers_empty,
+            rpc_allow_unknown_build_id: settings.rpc_allow_unknown_build_id,
+            local_build_id: local_build_id.clone(),
+            local_rpc_port,
+            local_contributing_healthy: local_contribution_health(topology.as_ref()),
+        },
+        backend_reachable: topology.is_some() || backend_settings.is_some(),
+        notes,
+    })
 }
 
 fn print_doctor_report(options: &DoctorOptions) -> Result<()> {
@@ -15702,6 +16302,34 @@ fn print_doctor_report(options: &DoctorOptions) -> Result<()> {
         }
     }
 
+    // W3b: optional distributed placement/distribution report. Additive:
+    // classic checks/statuses are unchanged; this only contributes checks and
+    // a nested JSON blob when --distributed is passed.
+    let distributed_report: Option<placement_policy::DistributedDoctorReport> =
+        if options.distributed {
+            let input = collect_distributed_doctor_input(options)?;
+            Some(placement_policy::run_distributed_doctor(&input))
+        } else {
+            None
+        };
+    if let Some(report) = distributed_report.as_ref() {
+        for check in &report.checks {
+            checks.push(DoctorCheck {
+                area: "distributed",
+                name: check.name,
+                status: match check.status {
+                    placement_policy::CheckStatus::Pass => DoctorStatus::Pass,
+                    placement_policy::CheckStatus::Warn => DoctorStatus::Warn,
+                    placement_policy::CheckStatus::Fail => DoctorStatus::Fail,
+                    placement_policy::CheckStatus::Skip => DoctorStatus::Skip,
+                },
+                detail: check.detail.clone(),
+                fix: check.fix.clone(),
+                context_json: check.context.as_ref().map(|value| value.to_string()),
+            });
+        }
+    }
+
     println!(
         "Ghost-Link Doctor Report
 "
@@ -15711,7 +16339,18 @@ fn print_doctor_report(options: &DoctorOptions) -> Result<()> {
 "
     );
 
-    for area in ["environment", "readiness", "accessibility", "accuracy"] {
+    let areas: Vec<&str> = if distributed_report.is_some() {
+        vec![
+            "environment",
+            "readiness",
+            "accessibility",
+            "accuracy",
+            "distributed",
+        ]
+    } else {
+        vec!["environment", "readiness", "accessibility", "accuracy"]
+    };
+    for area in areas {
         println!("{}:", area);
         for check in checks.iter().filter(|check| check.area == area) {
             println!(
@@ -15739,15 +16378,79 @@ fn print_doctor_report(options: &DoctorOptions) -> Result<()> {
         .iter()
         .filter(|check| check.status == DoctorStatus::Fail)
         .count();
+    let skip_count = checks
+        .iter()
+        .filter(|check| check.status == DoctorStatus::Skip)
+        .count();
 
     println!(
         "Summary: {} pass, {} warn, {} fail",
         pass_count, warn_count, fail_count
     );
 
+    if let Some(report) = distributed_report.as_ref() {
+        println!(
+            "Distributed placement: mode requested={:?} settings={:?} resolved={} explicit={}",
+            report.mode_requested.map(|mode| mode.as_str()),
+            report.mode_settings.map(|mode| mode.as_str()),
+            report.mode_resolved.as_str(),
+            report.mode_explicit
+        );
+        println!("  recommendation: {}", report.recommendation.action);
+        println!("  reason: {}", report.recommendation.reason);
+        println!("  detail: {}", report.recommendation.detail);
+        let pass = report
+            .checks
+            .iter()
+            .filter(|check| check.status == placement_policy::CheckStatus::Pass)
+            .count();
+        let skip = report
+            .checks
+            .iter()
+            .filter(|check| check.status == placement_policy::CheckStatus::Skip)
+            .count();
+        println!(
+            "  checks: {} pass, {} warn, {} fail, {} skip",
+            pass,
+            report.warn_count(),
+            report.fail_count(),
+            skip
+        );
+        for command in &report.recommendation.commands {
+            println!("  $ {command}");
+        }
+        if !report.limitations.is_empty() {
+            println!("  limitations:");
+            for limit in &report.limitations {
+                println!("    - {limit}");
+            }
+        }
+        println!();
+    }
+
     if let Some(path) = options.json_out.as_deref() {
-        write_doctor_report_json(path, &checks, pass_count, warn_count, fail_count)?;
+        write_doctor_report_json(
+            path,
+            &checks,
+            pass_count,
+            warn_count,
+            fail_count,
+            skip_count,
+            distributed_report
+                .as_ref()
+                .map(|report| report.to_json())
+                .as_ref(),
+        )?;
         println!("Doctor report JSON written to: {}", path.display());
+    }
+
+    if let Some(report) = distributed_report.as_ref() {
+        if report.fail_count() > 0 {
+            anyhow::bail!(
+                "distributed doctor reported {} failing check(s)",
+                report.fail_count()
+            );
+        }
     }
 
     println!(
@@ -16448,6 +17151,7 @@ mod native_engine;
 mod ollama;
 mod otel;
 mod placement_plan;
+mod placement_policy;
 mod recall;
 mod rpc_cluster;
 mod rpc_tls;
