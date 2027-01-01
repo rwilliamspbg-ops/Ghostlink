@@ -11,7 +11,7 @@ This guide provides a progressive path for deploying Ghost-Link:
 | Path | Command | What you get | Needs |
 |---|---|---|---|
 | CLI-only (default) | `sh install.sh` | `ghost-link` CLI + OpenAI-compatible API server on `:8003` | nothing but the release download |
-| Full stack, user-level | `sh install.sh --full --bundle-dir <dir>` (or `--bundle-file` / `--bundle-url`) | `ghost-link` + Go `control-plane` + built React GUI + `ghostlink-studio.sh start/stop/status` (control plane/GUI `:8000`, API `:8003`, logs, health check) | a full bundle (see "Full bundle publication (gap)" below) |
+| Full stack, user-level | `sh install.sh --full` (published full bundle; `--bundle-dir` / `--bundle-file` / `--bundle-url` overrides) | `ghost-link` + Go `control-plane` + built React GUI + `ghostlink-studio.sh start/stop/status` (control plane/GUI `:8000`, API `:8003`, logs, health check) | full-stack release assets (see "Full bundle publication" below) |
 | From source | `cargo build --workspace`, then `./launch.sh` or `make build` | full stack with dev/GPU backends | Rust, Go, Node.js, cmake optional for llama.cpp |
 | Container | `docker compose -f deploy/docker/docker-compose.local.yml up --build` | full stack in containers | Docker |
 
@@ -24,8 +24,11 @@ Notes:
 - On Windows the same modes exist in `scripts/install.ps1`
   (`-Full -BundleDir ...`); it writes `ghostlink-studio.ps1`. PowerShell
   syntax was not executed in this environment (no pwsh available).
-- `--full` with no bundle exits non-zero with an explanation rather than
-  installing a partial stack. See the gap note below.
+- `--full` prefers the published full-stack asset and verifies the archive
+  checksum plus every file in the bundle's `SHA256SUMS`. If the release is
+  CLI-only, or the full asset/checksum is missing or mismatched, it exits
+  non-zero with an explanation rather than installing a partial stack. See the
+  section below.
 
 ## Prerequisites
 
@@ -160,48 +163,81 @@ For a containerized two-machine-shaped example, see
 real multi-host topology than loopback.
 
 
-## Full bundle publication (gap)
+## Full bundle publication
 
-`scripts/release_bundle.sh` builds the full stack: the `ghost-link` release
-binary, the Go `control-plane` binary, the built React frontend in
-`ghostlink_gui_modern/dist` (copied to `<out>/gui/dist`), and a `SHA256SUMS`
-covering all of them. Unsigned mode is fine for local testing:
+Each platform release publishes both the CLI-only assets and a full-stack
+bundle:
+
+| Asset | Contents |
+|---|---|
+| `ghost-link-<platform>` | CLI + OpenAI-compatible API server (the CLI-only release) |
+| `SHA256SUMS-<platform>` | checksums for the CLI release build outputs |
+| `sbom.spdx.json` | SPDX SBOM for the native ubuntu CLI build |
+| `ghostlink-full-<platform>.tar.gz` | `ghost-link`, `control-plane`, `gui/dist`, `SHA256SUMS`, `MANIFEST.txt` |
+| `ghostlink-full-<platform>.tar.xz` | alternate compression of the same full bundle, when the runner has xz |
+| `SHA256SUMS-full-<platform>` | SHA256 of the full archives; signed with the release GPG key when one is configured |
+
+`<platform>` is the workflow matrix suffix: `ubuntu-latest`,
+`ubuntu-latest-arm64`, `macos-latest`, `macos-latest-arm64`, or
+`windows-latest`. The full archive uses canonical binary names
+(`ghost-link`, `control-plane`) so `install.sh` does not need to know the
+suffix. The workflow builds every matrix entry, validates the archives with
+`tests/installer/verify_full_bundle.sh`, and attaches the full archives plus
+`SHA256SUMS-full-<platform>` alongside the CLI assets and SBOM.
+
+`sh install.sh --full` downloads the full archive and
+`SHA256SUMS-full-<platform>` for the current platform/arch, verifies the
+archive against that file, then verifies every file in the bundle's
+`SHA256SUMS`. A missing archive, missing checksum file, or any mismatch exits
+non-zero before anything is installed. Overrides:
+`--bundle-dir DIR`, `--bundle-file FILE`, `--bundle-url URL`, or
+`GHOSTLINK_FULL_BUNDLE=FILE|DIR`.
+
+Older releases (before the full-stack publishing change) are CLI-only; for
+those, or for an offline/mirrored bundle, build one with Rust, Go and Node.js:
 
 ```bash
 bash scripts/release_bundle.sh ./artifacts/release unsigned
 # -> ./artifacts/release/{ghost-link,control-plane,gui/dist,...,SHA256SUMS}
+sh install.sh --full --bundle-dir ./artifacts/release
 ```
 
-**What the GitHub release actually publishes today is not that bundle.**
-`.github/workflows/release-artifacts.yml` attaches only
-`ghost-link-<suffix>*`, `SHA256SUMS-<suffix>*` and `sbom.spdx.json`; the
-control-plane binary and `gui/` are not attached (verified against the
-v3.0.1 release asset list). So a bare `install.sh --full` cannot work from
-the release yet: it exits non-zero with the exact build/install commands
-instead of installing a partial stack.
-
-Workarounds:
+To distribute an archive yourself:
 
 ```bash
-# 1. Build the full bundle on a machine with Rust, Go and Node.js
-bash scripts/release_bundle.sh ./artifacts/release unsigned
-sh install.sh --full --bundle-dir ./artifacts/release
-
-# 2. Or distribute it as an archive you trust
 tar -czf ghostlink-full-ubuntu-latest.tar.gz -C ./artifacts/release .
 sh install.sh --full --bundle-file ./ghostlink-full-ubuntu-latest.tar.gz
 ```
 
-Suggested release change (not applied here -- outside this change's file
-ownership): add the built `control-plane-<suffix>` and `gui/**` assets to
-the `files:` list in `.github/workflows/release-artifacts.yml` so
-`install.sh --full` works from the one-line URL. Until then, document the
-build step (this section) rather than implying a full release asset exists.
+`scripts/release_bundle.sh` can also emit the published layout directly, with
+a platform suffix and the full archives:
+
+```bash
+bash scripts/release_bundle.sh ./artifacts/release unsigned ubuntu-latest "" ghostlink-full-ubuntu-latest
+# -> ghost-link-ubuntu-latest, control-plane-ubuntu-latest, gui/dist,
+#    SHA256SUMS-ubuntu-latest, ghostlink-full-ubuntu-latest.tar.gz (.tar.xz
+#    when xz is available), SHA256SUMS-full-ubuntu-latest
+```
+
+Verify a bundle directory or archive before installing:
+
+```bash
+tests/installer/verify_full_bundle.sh ./artifacts/release
+# or
+tests/installer/verify_full_bundle.sh ghostlink-full-ubuntu-latest.tar.gz
+```
 
 Verify an install (clean temp dir, real start/stop, ephemeral ports) with:
 
 ```bash
 tests/installer/smoke_install.sh --bundle ./artifacts/release --with-cli
+```
+
+The full-stack regression suite (build, published-asset install/start, and
+fail-closed cases) is:
+
+```bash
+tests/installer/test_full_release.sh
 ```
 
 ## Cluster join vs worker start (v3.0.1)
