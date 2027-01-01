@@ -87,7 +87,7 @@ services:
       GHOSTLINK_MODELS_PATH: "/tmp/models.json"
       GHOSTLINK_API_KEY_PATH: "/tmp/api_key.txt"
       GHOSTLINK_API_KEY: "ghostlink-rpc-fabric-bench-test-key-0123456789abcdef0123456789ab"
-      GHOSTLINK_LLAMA_NGL: "${GHOSTLINK_BENCH_NGL:-0}"
+      GHOSTLINK_LLAMA_NGL: "${GHOSTLINK_BENCH_NGL:--1}"
       RUST_LOG: "info,ghost_link=debug"
     depends_on:
       rpc-bench-contributor:
