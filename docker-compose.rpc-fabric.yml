@@ -35,6 +35,7 @@ services:
       GHOSTLINK_CONTRIBUTE_COMPUTE: "true"
       GHOSTLINK_DISTRIBUTED_INFERENCE: "false"
       GHOSTLINK_RPC_PORT: "50052"
+      GHOSTLINK_RPC_SERVER_LOG: "/tmp/ggml-rpc-server.log"
       GHOSTLINK_DISCOVERY_BROADCAST: "255.255.255.255:45885"
       GHOSTLINK_RPC_SERVER_LOG: "/tmp/ggml-rpc-server.log"
       GHOSTLINK_SETTINGS_PATH: "/tmp/settings.json"
@@ -85,11 +86,13 @@ services:
       GHOSTLINK_CONTRIBUTE_COMPUTE: "false"
       GHOSTLINK_DISTRIBUTED_INFERENCE: "true"
       GHOSTLINK_RPC_PORT: "50052"
+      GHOSTLINK_RPC_SERVER_LOG: "/tmp/ggml-rpc-server.log"
       GHOSTLINK_DISCOVERY_BROADCAST: "255.255.255.255:45885"
       GHOSTLINK_SETTINGS_PATH: "/tmp/settings.json"
       GHOSTLINK_MODELS_PATH: "/tmp/models.json"
       GHOSTLINK_API_KEY_PATH: "/tmp/api_key.txt"
       GHOSTLINK_API_KEY: "ghostlink-rpc-fabric-test-key-0123456789abcdef0123456789abcdef"
+      GHOSTLINK_LLAMA_NGL: "${GHOSTLINK_LLAMA_NGL:-0}"
       RUST_LOG: "info,ghost_link=debug"
     depends_on:
       rpc-contributor:
