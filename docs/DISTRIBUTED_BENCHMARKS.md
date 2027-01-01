@@ -98,8 +98,14 @@ failure. `summary.json` records `request_after_kill.outcome` and
   `--rpc`/`-ts`, empty `rpc_hosts`, share 0, settings false) and states the
   launcher blocker/workaround instead of a silent no-op. Observed: assert default
   NGL 0 exits 0; assert compute NGL 0 exits 1 (no-offload); assert compute NGL
-  -1 exits 1 with the preflight blocker text above. The standalone harness is the
-  verified two-process split. Workaround if you control the launcher: ensure the
+  -1 exits 1 with the preflight blocker text above. The benchmark coordinator is
+  now configured distributed=true/NGL=-1 by default (see below) and
+  `rpc_fabric_benchmark.py` runs the same preflight before the compute gate; a
+  bench run with `--skip-single-node --require-compute-split` exits 1 with the
+  exact preflight (no --rpc/-ts, empty rpc_hosts, share 0) even after a
+  coordinator restart and an API settings patch, because the launcher still does
+  not append `--rpc`/`-ts`. The standalone harness is the verified two-process
+  split. Workaround if you control the launcher: ensure the
   coordinator starts with `GHOSTLINK_DISTRIBUTED_INFERENCE=true` and
   `GHOSTLINK_LLAMA_NGL=-1` and that the log contains
   `[model-load] Distributed inference enabled: --rpc ...` and a llama-server
@@ -118,6 +124,38 @@ failure. `summary.json` records `request_after_kill.outcome` and
 - **netem**: `tc` exists at `/usr/sbin/tc` but this process lacks CAP_NET_ADMIN,
   so `scripts/wan_netem_matrix.py` exits 3 with MANUAL/REAL RUN REQUIRED and no
   numbers. Not run.
+
+## Benchmark coordinator defaults and preflight
+
+`docker-compose.rpc-fabric-benchmark.yml` now starts the benchmark coordinator
+with `GHOSTLINK_DISTRIBUTED_INFERENCE` defaulting to **true** and
+`GHOSTLINK_LLAMA_NGL` defaulting to **-1** (both overridable via
+`GHOSTLINK_BENCH_DISTRIBUTED` / `GHOSTLINK_BENCH_NGL`). The normal
+`docker-compose.rpc-fabric.yml` coordinator stays CPU-safe at NGL 0 (contributor
+distributed false), and the normal assert compose coordinator is NGL 0 unless
+`GHOSTLINK_LLAMA_NGL` is set.
+
+Verified with:
+
+```
+docker compose -f docker-compose.rpc-fabric-benchmark.yml config --format json
+docker compose -f docker-compose.rpc-fabric.yml config --format json
+```
+
+which expands to: bench coordinator distributed=true/ngl=-1; normal coordinator
+distributed=true/ngl=0; normal contributor distributed=false.
+
+`rpc_fabric_benchmark.py` now calls `preflight_compute_split` before the compute
+gate (and reads 5000 coordinator log lines so the `[perf-tier]` line is not
+pushed out by TRACE noise). With the corrected bench config, a split run
+(`--skip-single-node --require-compute-split`) still exits 1 with the explicit
+preflight: no `--rpc`/`-ts` line, empty `rpc_hosts`, `distributed_active=false`,
+share 0, despite settings ngl=-1/distributed true and discovery count 3. A
+coordinator restart and an API settings patch did not make the launcher append
+`--rpc`/`-ts`, so this is a `crates/ghost-link` launcher blocker, not a compose
+default; the preflight fails closed instead of silently reporting connectivity.
+`tests/test_compose_defaults.py` regression-tests the bench distributed/non-zero
+NGL defaults and the normal CPU-safe NGL 0 default.
 
 ## Netem matrix (manual / real-run commands)
 
@@ -151,6 +189,7 @@ Profiles: delay 0/10/30/50 ms, loss 0/1%, 3 runs each. The matrix script exits
 | No offload (standalone) | `--ngl 0 --require-compute-split` | exit 1, worker delta ~147 KB, coordinator delta ~0 |
 | No offload (ghostlink assert) | NGL 0 + `--require-compute-split` | exit 1, preflight: effective_ngl 0 / no --rpc / no rpc_hosts / share 0 |
 | Ghostlink NGL -1 but launcher omits --rpc | NGL -1 + `--require-compute-split` | exit 1, explicit preflight launcher blocker (no --rpc/-ts, share 0, settings false) |
+| Benchmark split preflight (bench coordinator NGL -1/distributed true, no --rpc) | `rpc_fabric_benchmark.py --skip-single-node --require-compute-split` | exit 1, preflight: no --rpc/-ts, empty rpc_hosts, share 0 |
 | Assert default connectivity-only, markerless log | NGL 0, no `--require-compute-split` | exit 0 (log markers not required by default) |
 | Kill default on empty_success | `--kill-contributor` (no escape) | exit 1, "not a clean failure/non-200" |
 | Kill with escape | `--kill-contributor --allow-empty-success` | exit 0 with exploration-only warning (recovered) |
@@ -163,14 +202,16 @@ Profiles: delay 0/10/30/50 ms, loss 0/1%, 3 runs each. The matrix script exits
 | netem without privileges | `wan_netem_matrix.py --model ...` | exit 3 MANUAL/REAL RUN REQUIRED, no numbers |
 
 Unit tests: full suite `python3 -m unittest tests.test_rpc_fabric_compute_split
-tests.test_two_node_split_lan tests.test_rpc_fabric_assert tests.test_rpc_fabric_soak`
-→ 55/55 pass (30 compute-split/preflight/log-mode, 6 kill-gate/CLI, 19 existing
-assert/soak).
+tests.test_two_node_split_lan tests.test_rpc_fabric_assert tests.test_rpc_fabric_soak
+tests.test_compose_defaults` → 58/58 pass (30 compute-split/preflight/log-mode,
+6 kill-gate/CLI, 19 existing assert/soak, 3 compose-default regressions).
 
 ## Files
 
 - `scripts/rpc_fabric_benchmark.py` — compute-split gate, memory evidence,
-  parity comparator, `--ctx-size`, `--strict-rpc-log`, fixed `connections_before` crash.
+  parity comparator, `--ctx-size`, `--strict-rpc-log`, fixed `connections_before`
+  crash, `preflight_compute_split` before the gate, 5000-line coordinator log
+  tail.
 - `scripts/rpc_fabric_assert.py` — compute-split gate, optional
   `--strict-rpc-log` / `--memory-evidence`, mode-dependent log policy (default
   connectivity-only does not require markers; compute/strict do),
@@ -183,12 +224,14 @@ assert/soak).
   `--allow-empty-success` exploration escape, and `evaluate_kill_gate` tests.
 - `scripts/wan_netem_matrix.py` — netem matrix with explicit MANUAL exit 3.
 - `tests/test_rpc_fabric_compute_split.py`,
-  `tests/test_two_node_split_lan.py`, `scripts/testdata/*` — unit tests and
-  fixtures (connection-only vs compute logs, single/split topologies, launch
-  lines, kill-gate cases).
+  `tests/test_two_node_split_lan.py`, `tests/test_compose_defaults.py`,
+  `scripts/testdata/*` — unit tests and fixtures (connection-only vs compute
+  logs, single/split topologies, launch lines, kill-gate cases, compose
+  defaults).
 - `docker-compose.rpc-fabric.yml` / `docker-compose.rpc-fabric-benchmark.yml` —
-  `GHOSTLINK_LLAMA_NGL` passthrough, `GHOSTLINK_RPC_SERVER_LOG`, bench
-  distributed env, single-node coordinator service on 8021.
+  `GHOSTLINK_LLAMA_NGL` passthrough, `GHOSTLINK_RPC_SERVER_LOG`, benchmark
+  coordinator distributed=true/NGL default -1 (normal coordinator NGL 0),
+  single-node coordinator service on 8021.
 
 GPU testing is later and was not run. No real LAN/WAN or netem numbers are
 claimed.
