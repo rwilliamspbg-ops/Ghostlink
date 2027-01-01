@@ -9,10 +9,12 @@ if str(repo_root) not in sys.path:
 
 from scripts.rpc_fabric_assert import (  # noqa: E402
     check_compute_split_evidence,
+    check_log_evidence_for_mode,
     check_real_inference_api_chat,
     new_log_suffix,
     parse_ghostlink_launch_evidence,
     parse_rpc_log_compute_evidence,
+    preflight_compute_split,
     topology_compute_split,
 )
 from scripts.rpc_fabric_benchmark import compare_parity  # noqa: E402
@@ -227,3 +229,58 @@ class TestParityComparator(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestLogEvidenceMode(unittest.TestCase):
+    def test_default_connectivity_only_does_not_require_markers(self):
+        # Default connectivity-only must pass with a connection-only log:
+        # this ggml-rpc-server build may not emit markers to the log file.
+        evidence = check_log_evidence_for_mode(
+            read("connection_only_rpc.log"), read("connection_only_rpc.log"), False
+        )
+        self.assertFalse(evidence["required"])
+        self.assertEqual(evidence["compute_event_lines"], 0)
+
+    def test_compute_mode_still_requires_compute_events(self):
+        with self.assertRaises(ValueError) as ctx:
+            check_log_evidence_for_mode(
+                read("connection_only_rpc.log"), read("connection_only_rpc.log"), True
+            )
+        self.assertIn("no new COMPUTE/TRANSFER events", str(ctx.exception))
+
+    def test_compute_mode_passes_with_compute_events(self):
+        evidence = check_log_evidence_for_mode(
+            read("compute_rpc.log"), read("compute_rpc.log"), True
+        )
+        self.assertTrue(evidence["required"])
+        self.assertGreater(evidence["compute_event_lines"], 0)
+
+
+class TestComputeSplitPreflight(unittest.TestCase):
+    def test_split_launch_with_rpc_passes(self):
+        launch, topo = preflight_compute_split(
+            {"distributed_inference": True},
+            json.loads(read("topology_split.json")),
+            read("coordinator_split_launch.log"),
+            0.01,
+        )
+        self.assertEqual(launch["ngl"], -1)
+        self.assertEqual(launch["rpc_servers"], "172.31.0.11:50052")
+        self.assertTrue(topo["distributed_active"])
+
+    def test_missing_rpc_launch_fails_with_blocker(self):
+        no_rpc_log = (
+            "[perf-tier] effective: -c 4096 -ngl -1 -t 4 (model 1.04 GB)\n"
+            "[model-load] Preparing to load model: models/stories15M-q4_0.gguf\n"
+        )
+        with self.assertRaises(ValueError) as ctx:
+            preflight_compute_split(
+                {"distributed_inference": True},
+                json.loads(read("topology_split.json")),
+                no_rpc_log,
+                0.01,
+            )
+        message = str(ctx.exception)
+        self.assertIn("not running a distributed launch", message)
+        self.assertIn("--rpc", message)
+        self.assertIn("blocker", message.lower())

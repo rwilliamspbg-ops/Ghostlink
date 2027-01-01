@@ -13,6 +13,7 @@
       {"node_id": "coordinator", "label": "coordinator", "weight": 0.5, "percentage": 0.5, "vram_gb": 0.0, "system_memory_gb": 3.0, "capacity_label": "3 GB RAM (CPU)"},
       {"node_id": "contributor", "label": "contributor", "weight": 0.5, "percentage": 0.5, "vram_gb": 0.0, "system_memory_gb": 3.0, "capacity_label": "3 GB RAM (CPU)"}
     ],
-    "rpc_hosts": ["172.31.0.11:50052"]
+    "rpc_hosts": ["172.31.0.11:50052"],
+    "remote_share": 0.5
   }
 }
