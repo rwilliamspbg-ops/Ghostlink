@@ -89,6 +89,7 @@ from scripts.rpc_fabric_assert import (  # noqa: E402
     check_compute_split_evidence,
     new_log_suffix,
     parse_rpc_log_compute_evidence,
+    preflight_compute_split,
 )
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -392,7 +393,7 @@ def run_phase(
     except requests.RequestException as err:
         log(f"warning: could not read /api/cluster/topology: {err}")
     logs_result = subprocess.run(
-        ["docker", "logs", "--tail", "2000", coordinator_container],
+        ["docker", "logs", "--tail", "5000", coordinator_container],
         capture_output=True,
         text=True,
     )
@@ -401,6 +402,7 @@ def run_phase(
     compute_evidence = None
     if expect_distributed:
         if require_compute_split:
+            preflight_compute_split(settings, topology_data, coordinator_logs, min_remote_share)
             memory_evidence = memory_split_evidence(reference_phase, {"post_load_memory_bytes": post_load_memory})
             compute_label, compute_evidence = check_compute_split_evidence(
                 topology_data,
