@@ -52,7 +52,9 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass, field
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import Optional
 
 DEFAULT_BASE = os.environ.get("GHOSTLINK_BENCH_URL", "https://127.0.0.1:8003")
@@ -87,6 +89,16 @@ class Sample:
     # Server-lifetime TTFT p50, reported once for context and never attributed to a
     # single run.
     rolling_ttft_p50: Optional[float] = None
+
+
+@dataclass
+class StreamResult:
+    """One streamed request measured end to end (used by the concurrent load)."""
+
+    ttft_ms: Optional[float]
+    total_ms: float
+    tokens: int
+    error: Optional[str] = None
 
 
 @dataclass
@@ -276,12 +288,64 @@ class Bench:
             s.error = s.error or "not real inference"
         return s
 
+    def _stream_measure(self, prompt: str) -> "StreamResult":
+        """One streamed request, measured end to end.
+
+        Returns TTFT (ms), total wall time (ms), tokens received, and an error
+        string. Unlike the old `_stream_once`, which returned on the first token,
+        this drains the stream so the caller can measure generation throughput and
+        per-client latency under concurrency.
+        """
+        req = urllib.request.Request(
+            f"{self.base}/api/inference/chat",
+            data=json.dumps({"message": prompt, "stream": True, "max_tokens": 24}).encode(),
+            headers={"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"},
+        )
+        started = time.time()
+        tokens = 0
+        ttft_ms: Optional[float] = None
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout, context=self.ctx) as r:
+                for raw in r:
+                    line = raw.decode("utf-8", "replace").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    body = line[5:].strip()
+                    if not body or body == "[DONE]":
+                        continue
+                    try:
+                        ev = json.loads(body)
+                    except json.JSONDecodeError:
+                        continue
+                    if ev.get("token"):
+                        tokens += 1
+                        if ttft_ms is None:
+                            # Start the clock BEFORE the request, not after the
+                            # headers arrive. TTFT is measured from the caller's
+                            # perspective -- it includes the prefill of a large
+                            # prompt, which is exactly the cost worth knowing.
+                            ttft_ms = (time.time() - started) * 1000.0
+        except Exception as exc:  # noqa: BLE001 - report, never raise inside a load run
+            return StreamResult(
+                ttft_ms=ttft_ms,
+                total_ms=(time.time() - started) * 1000.0,
+                tokens=tokens,
+                error=repr(exc)[:80],
+            )
+        return StreamResult(
+            ttft_ms=ttft_ms,
+            total_ms=(time.time() - started) * 1000.0,
+            tokens=tokens,
+            error=None,
+        )
+
     def _stream_once(self, prompt: str) -> Optional[float]:
         """One streamed request, returning its measured TTFT in ms.
 
         Needed because TTFT is unobservable on a buffered response. The server
         records it per streamed turn; this populates that rolling window so the
-        measured runs have something to report.
+        measured runs have something to report. Returns on the first token: this
+        probe exists only to capture TTFT, not to measure generation.
         """
         req = urllib.request.Request(
             f"{self.base}/api/inference/chat",
@@ -339,6 +403,223 @@ class Bench:
                 flush=True,
             )
         return res
+
+
+def _quantile(values: list[float], q: float) -> Optional[float]:
+    if not values:
+        return None
+    ordered = sorted(values)
+    if q <= 0.0:
+        return ordered[0]
+    if q >= 1.0:
+        return ordered[-1]
+    position = (len(ordered) - 1) * q
+    lower = int(position)
+    upper = min(lower + 1, len(ordered) - 1)
+    frac = position - lower
+    return ordered[lower] * (1.0 - frac) + ordered[upper] * frac
+
+
+@dataclass
+class ClientStats:
+    client: int
+    runs: int
+    ok: int
+    errors: int
+    p50_ms: Optional[float]
+    p95_ms: Optional[float]
+    p99_ms: Optional[float]
+    ttft_p50_ms: Optional[float]
+    ttft_p95_ms: Optional[float]
+    tokens: int
+    tok_s: Optional[float]
+
+
+def build_client_stats(
+    client_index: int, results: list[StreamResult], client_wall_s: float
+) -> ClientStats:
+    ok = [result for result in results if result.error is None]
+    totals = [result.total_ms for result in ok]
+    ttfts = [result.ttft_ms for result in ok if result.ttft_ms is not None]
+    tokens = sum(result.tokens for result in ok)
+    return ClientStats(
+        client=client_index,
+        runs=len(results),
+        ok=len(ok),
+        errors=len(results) - len(ok),
+        p50_ms=_quantile(totals, 0.50),
+        p95_ms=_quantile(totals, 0.95),
+        p99_ms=_quantile(totals, 0.99),
+        ttft_p50_ms=_quantile(ttfts, 0.50),
+        ttft_p95_ms=_quantile(ttfts, 0.95),
+        tokens=tokens,
+        tok_s=(tokens / client_wall_s) if client_wall_s > 0 else None,
+    )
+
+
+def aggregate_concurrent(stats: list[ClientStats], wall_s: float) -> dict:
+    """Aggregate goodput and per-client spread for a closed-loop load."""
+    total_runs = sum(client.runs for client in stats)
+    ok_runs = sum(client.ok for client in stats)
+    total_tokens = sum(client.tokens for client in stats)
+    rates = [client.tok_s for client in stats if client.tok_s is not None]
+    spread = (max(rates) / min(rates)) if rates and min(rates) > 0 else None
+    return {
+        "clients": len(stats),
+        "runs": total_runs,
+        "ok": ok_runs,
+        "errors": total_runs - ok_runs,
+        "error_rate": (total_runs - ok_runs) / total_runs if total_runs else 0.0,
+        "total_tokens": total_tokens,
+        "wall_s": wall_s,
+        "aggregate_goodput_tok_s": (total_tokens / wall_s) if wall_s > 0 else None,
+        "per_client_tok_s": [client.tok_s for client in stats],
+        "client_throughput_spread": spread,
+    }
+
+
+def measure_concurrent(
+    bench: Bench,
+    label: str,
+    runs: int,
+    prompt_tokens: int,
+    clients: int,
+    warmup: int = 1,
+) -> tuple[list[ClientStats], dict]:
+    """Closed-loop concurrent load: N clients, each running `runs` requests.
+
+    Every client runs its requests back-to-back; rounds are not synchronized.
+    Aggregate goodput is total generated tokens divided by the measured wall
+    time of the whole load, so it is a real goodput number, not a sum of
+    per-client rates measured over different windows.
+    """
+    prompt = build_prompt(prompt_tokens)
+    for _ in range(max(1, warmup)):
+        for client_index in range(clients):
+            bench._stream_measure(prompt)
+
+    results: list[list[StreamResult]] = [[] for _ in range(clients)]
+    client_walls = [0.0] * clients
+
+    def worker(client_index: int) -> None:
+        started = time.perf_counter()
+        for _ in range(runs):
+            results[client_index].append(bench._stream_measure(prompt))
+        client_walls[client_index] = time.perf_counter() - started
+
+    started = time.perf_counter()
+    with ThreadPoolExecutor(max_workers=clients) as pool:
+        list(pool.map(worker, range(clients)))
+    wall_s = time.perf_counter() - started
+
+    stats = [
+        build_client_stats(client_index, results[client_index], client_walls[client_index])
+        for client_index in range(clients)
+    ]
+    return stats, aggregate_concurrent(stats, wall_s)
+
+
+def concurrent_to_json(
+    label: str,
+    stats: list[ClientStats],
+    aggregate: dict,
+    context: dict,
+    prompt_tokens: int,
+    runs: int,
+) -> dict:
+    return {
+        "mode": "concurrent",
+        "label": label,
+        "model": context.get("model"),
+        "clients": aggregate["clients"],
+        "runs_per_client": runs,
+        "prompt_tokens": prompt_tokens,
+        "wall_s": aggregate["wall_s"],
+        "aggregate": aggregate,
+        "clients_detail": [asdict(client) for client in stats],
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+
+
+def single_to_json(result: Result, context: dict, prompt_tokens: int) -> dict:
+    return {
+        "mode": "single",
+        "label": result.label,
+        "model": context.get("model"),
+        "runs": len(result.samples),
+        "ok": result.ok,
+        "prompt_tokens": prompt_tokens,
+        "median_prompt_tps": result.median("prompt_tps"),
+        "median_decode_tps": result.median("decode_tps"),
+        "median_ttft_ms": result.median("ttft_ms"),
+        "median_total_ms": result.median("total_ms"),
+        "errors": sorted({s.error for s in result.samples if s.error}),
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+
+
+def report_concurrent(
+    stats: list[ClientStats], aggregate: dict, context: dict
+) -> None:
+    """Print per-client p50/p95 and aggregate goodput for a concurrent load."""
+    print()
+    print("=" * 78)
+    print(
+        f"CONCURRENT INFERENCE — {aggregate['clients']} clients "
+        f"(closed loop, {stats[0].runs if stats else 0} requests each)"
+    )
+    print("=" * 78)
+    if context.get("model"):
+        print(f"  model      : {context['model']}")
+    print(
+        f"  wall       : {aggregate['wall_s']:.2f}s for "
+        f"{aggregate['ok']}/{aggregate['runs']} requests "
+        f"({aggregate['error_rate']:.2%} errors)"
+    )
+    print()
+    header = (
+        f"{'client':>7}{'ok':>6}{'p50 ms':>12}{'p95 ms':>12}{'p99 ms':>12}"
+        f"{'ttft p50':>12}{'ttft p95':>12}{'tok/s':>12}"
+    )
+    print(header)
+    print("-" * len(header))
+    for client in stats:
+        print(
+            f"{client.client:>7}{client.ok:>6}/{client.runs:<4}"
+            f"{fmt(client.p50_ms, '', 12)}"
+            f"{fmt(client.p95_ms, '', 12)}"
+            f"{fmt(client.p99_ms, '', 12)}"
+            f"{fmt(client.ttft_p50_ms, '', 12)}"
+            f"{fmt(client.ttft_p95_ms, '', 12)}"
+            f"{fmt(client.tok_s, ' tok/s', 12)}"
+        )
+    print("-" * len(header))
+    print(
+        f"{'AGG':>7}{aggregate['ok']:>6}/{aggregate['runs']:<4}"
+        f"{'-':>12}{'-':>12}{'-':>12}"
+        f"{'-':>12}{'-':>12}"
+        f"{fmt(aggregate['aggregate_goodput_tok_s'], ' tok/s', 12)}"
+    )
+    print()
+    print(
+        f"  aggregate goodput : {fmt(aggregate['aggregate_goodput_tok_s'], ' tok/s', 16)} "
+        f"(total tokens / wall)"
+    )
+    print(
+        f"  per-client tok/s  : "
+        + ", ".join(fmt(v, " tok/s", 12) for v in aggregate["per_client_tok_s"])
+    )
+    print(
+        f"  client spread     : "
+        f"{fmt(aggregate['client_throughput_spread'], 'x', 12)} "
+        "(max/min per-client throughput; 1.00 means perfectly even)"
+    )
+    print(
+        "  load model        : closed-loop, "
+        f"{aggregate['clients']} concurrent clients x "
+        f"{stats[0].runs if stats else 0} sequential requests each; "
+        "not open-loop arrival rate, not a multi-machine network test"
+    )
 
 
 def report(results: list[Result], context: dict) -> None:
@@ -447,6 +728,21 @@ def main() -> int:
     ap.add_argument("--compare", default="", help="comma-separated labels to compare, e.g. local,rpc")
     ap.add_argument("--no-warmup", action="store_true", help="skip the warmup request")
     ap.add_argument(
+        "--clients",
+        type=int,
+        default=1,
+        help=(
+            "Concurrent HTTP clients (closed loop: each client runs its requests "
+            "back-to-back). Default 1 preserves the existing single-client "
+            "buffered/streaming measurement and output."
+        ),
+    )
+    ap.add_argument(
+        "--json-out",
+        default="",
+        help="Write machine-readable results (single or concurrent) to this JSON path",
+    )
+    ap.add_argument(
         "--overhead-only",
         action="store_true",
         help="measure only per-request fixed overhead (a five-word prompt) and exit",
@@ -483,10 +779,67 @@ def main() -> int:
         # tool catalog is exactly the kind of number that rots.
         return 0
 
+    if args.clients < 1:
+        ap.error("--clients must be greater than 0")
+
+    if args.clients > 1:
+        if args.compare:
+            print("note: --compare requires single-client runs; ignoring for this concurrent run")
+        stats, aggregate = measure_concurrent(
+            bench,
+            args.label,
+            args.runs,
+            args.prompt_tokens,
+            args.clients,
+            warmup=0 if args.no_warmup else 1,
+        )
+        report_concurrent(stats, aggregate, ctx)
+        if args.json_out:
+            Path(args.json_out).parent.mkdir(parents=True, exist_ok=True)
+            Path(args.json_out).write_text(
+                json.dumps(
+                    concurrent_to_json(
+                        args.label,
+                        stats,
+                        aggregate,
+                        ctx,
+                        args.prompt_tokens,
+                        args.runs,
+                    ),
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+        if aggregate["ok"] == 0:
+            print(
+                "error: no successful concurrent inference requests. This usually means "
+                "no model is loaded/available (or the server is not serving "
+                "/api/inference/chat). This is a failure, not a zero-throughput result.",
+                file=sys.stderr,
+            )
+            return 3
+        return 0
+
     res = bench.measure(
         args.label, args.runs, args.prompt_tokens, warmup=0 if args.no_warmup else 1
     )
     report([res], ctx)
+    if args.json_out:
+        Path(args.json_out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.json_out).write_text(
+            json.dumps(single_to_json(res, ctx, args.prompt_tokens), indent=2),
+            encoding="utf-8",
+        )
+
+    if res.ok == 0:
+        print(
+            "error: no successful inference requests. This usually means no model is "
+            "loaded/available (or the server is not serving /api/inference/chat). "
+            "Start a backend/model or point --base at a running instance; "
+            "this is a failure, not a zero-throughput result.",
+            file=sys.stderr,
+        )
+        return 3
 
     # Always show the overhead alongside throughput. The two answer different questions
     # and averaging them hides both: a healthy prefill rate says nothing about whether
