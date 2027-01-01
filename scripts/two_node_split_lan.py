@@ -102,6 +102,27 @@ def classify_outcome(result: dict) -> str:
     return "succeeded"
 
 
+def failover_gate(outcome: str, allow_empty_success: bool) -> tuple[bool, str]:
+    """Default failover policy: the coordinator must fail closed.
+
+    A post-kill HTTP 200 with empty content ("empty_success") is a real
+    robustness finding, not a pass. Only --allow-empty-success (exploration
+    only) tolerates it. Any other non-clean outcome (e.g. a non-empty success
+    after the peer was killed, meaning the coordinator did not notice the
+    failure) also fails.
+    """
+    if outcome == "clean_failure":
+        return True, "clean failure/non-200"
+    if outcome == "empty_success" and allow_empty_success:
+        return True, "empty success allowed explicitly via --allow-empty-success (exploration only)"
+    if outcome == "empty_success":
+        return False, (
+            "post-kill HTTP 200 with empty content is not a clean failure/non-200; "
+            "re-run with --allow-empty-success only for exploration"
+        )
+    return False, f"post-kill outcome {outcome!r} is not a clean failure/non-200"
+
+
 def wait_port(host: str, port: int, timeout: float = 30.0) -> bool:
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -449,6 +470,28 @@ def collect_worker_evidence(worker_log: Path | None, before: str = "") -> dict:
     return evidence
 
 
+def evaluate_kill_gate(failover: dict, allow_empty_success: bool) -> tuple[bool, str]:
+    """Decide whether a completed kill/drain run may exit 0.
+
+    Default requires a clean failure/non-200 when the worker was killed and a
+    successful recovery. Only --allow-empty-success tolerates empty_success,
+    and then only as an explicit exploration/opt-out, never as a clean pass.
+    """
+    outcome = failover.get("request_after_kill", {}).get("outcome")
+    gate_ok, gate_reason = failover_gate(outcome, allow_empty_success)
+    if not gate_ok:
+        detail = (
+            f"http={failover.get('request_after_kill', {}).get('http_status')} "
+            f"coordinator_alive={failover.get('request_after_kill', {}).get('coordinator_alive_after_kill')}"
+        )
+        return False, f"{gate_reason} ({detail})"
+    if not failover.get("recovered"):
+        return False, "contributor did not recover after restart"
+    if outcome == "empty_success":
+        return True, "empty success allowed explicitly via --allow-empty-success (exploration only)"
+    return True, "clean failure/non-200 and recovery verified"
+
+
 def run_failover_loopback(args, split_cmd: list[str], worker_proc: subprocess.Popen | None):
     """Kill the worker, test a clean failure, restart it, and verify recovery.
 
@@ -583,11 +626,14 @@ def main() -> int:
     parser.add_argument("--startup-timeout", type=float, default=180.0, help="seconds to wait for the coordinator /health 200 before issuing requests")
     parser.add_argument("--require-parity", action="store_true", help="fail if single-node and split content hashes differ")
     parser.add_argument("--require-compute-split", action="store_true",
-                        help="fail unless the worker log shows new COMPUTE/TRANSFER events for the split phase")
-    parser.add_argument("--kill-contributor", action="store_true", help="stop the worker, test failover, restart it")
-    parser.add_argument("--require-kill-clean", action="store_true",
-                        help="with --kill-contributor, fail unless the post-kill request is a clean error/non-200 "
-                             "(an HTTP 200 with empty content is reported as empty_success and fails this gate)")
+                        help="fail unless the split produced peer-side compute evidence (new COMPUTE/TRANSFER log events or plausible worker RSS buffer receipt)")
+    parser.add_argument("--kill-contributor", action="store_true",
+                        help="stop the worker, require a clean failure/non-200, restart it, and verify recovery "
+                             "(default fail-closed; use --allow-empty-success for exploration only)")
+    parser.add_argument("--allow-empty-success", action="store_true",
+                        help="with --kill-contributor, tolerate a post-kill HTTP 200 with empty content "
+                             "(empty_success) instead of failing. Exploration only: this is not a clean "
+                             "fail-closed result and should not be used as a pass in CI.")
     parser.add_argument("--skip-single-node", action="store_true", help="skip the single-node baseline (LAN only; disables parity)")
     parser.add_argument("--coordinator-url", default="", help="LAN: base URL of the running split llama-server coordinator")
     parser.add_argument("--single-node-url", default="", help="LAN: base URL of a running single-node llama-server (for parity)")
@@ -800,16 +846,13 @@ def main() -> int:
                 failover = run_failover_lan(args)
             summary["failover"] = failover
             log(f"failover: {json.dumps(failover)}")
-            if args.require_compute_split and not failover.get("recovered"):
-                log("FAILED: contributor did not recover after restart")
+            gate_ok, gate_reason = evaluate_kill_gate(failover, args.allow_empty_success)
+            if not gate_ok:
+                log(f"FAILED: {gate_reason}; the coordinator did not fail closed when the RPC peer died")
                 return 1
-            if args.require_kill_clean and failover.get("request_after_kill", {}).get("outcome") != "clean_failure":
-                log(f"FAILED: --require-kill-clean but post-kill outcome was "
-                    f"{failover['request_after_kill'].get('outcome')} "
-                    f"(http={failover['request_after_kill'].get('http_status')}, "
-                    f"coordinator_alive={failover['request_after_kill'].get('coordinator_alive_after_kill')}); "
-                    "the coordinator did not fail closed when the RPC peer died")
-                return 1
+            if failover.get("request_after_kill", {}).get("outcome") == "empty_success":
+                log("WARNING: post-kill HTTP 200 empty content was allowed via --allow-empty-success "
+                    "(exploration only); this is not a clean fail-closed result")
 
         (output_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
         log(f"wrote {output_dir / 'summary.json'}")
