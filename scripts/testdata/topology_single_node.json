@@ -1,0 +1,17 @@
+{
+  "count": 2,
+  "nodes": [
+    {"id": "coordinator", "role": "coordinator"},
+    {"id": "contributor", "role": "contributor"}
+  ],
+  "placement_plan": {
+    "distributed_active": false,
+    "has_plan": true,
+    "model_name": "stories15M-q4_0",
+    "summary_text": "Single-machine inference on local node for stories15M-q4_0.",
+    "tensor_splits": [
+      {"node_id": "coordinator", "label": "coordinator", "weight": 1.0, "percentage": 1.0, "vram_gb": 0.0, "system_memory_gb": 3.0}
+    ],
+    "rpc_hosts": []
+  }
+}
