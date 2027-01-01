@@ -6,6 +6,27 @@ This guide provides a progressive path for deploying Ghost-Link:
 2. Small local cluster (single host, multi-process)
 3. Multi-host LAN cluster (staged production rollout)
 
+## Install paths (pick one)
+
+| Path | Command | What you get | Needs |
+|---|---|---|---|
+| CLI-only (default) | `sh install.sh` | `ghost-link` CLI + OpenAI-compatible API server on `:8003` | nothing but the release download |
+| Full stack, user-level | `sh install.sh --full --bundle-dir <dir>` (or `--bundle-file` / `--bundle-url`) | `ghost-link` + Go `control-plane` + built React GUI + `ghostlink-studio.sh start/stop/status` (control plane/GUI `:8000`, API `:8003`, logs, health check) | a full bundle (see "Full bundle publication (gap)" below) |
+| From source | `cargo build --workspace`, then `./launch.sh` or `make build` | full stack with dev/GPU backends | Rust, Go, Node.js, cmake optional for llama.cpp |
+| Container | `docker compose -f deploy/docker/docker-compose.local.yml up --build` | full stack in containers | Docker |
+
+Notes:
+- None of these paths download models or weights. Models must already exist
+  (or be fetched by you); the installer never pulls multi-GB files.
+- None of the installer paths use sudo or enable a system service by default.
+  `--full` writes a user-level launcher; start/stop it yourself (`start`,
+  `stop`, `status`, `restart`, `logs`, `doctor`).
+- On Windows the same modes exist in `scripts/install.ps1`
+  (`-Full -BundleDir ...`); it writes `ghostlink-studio.ps1`. PowerShell
+  syntax was not executed in this environment (no pwsh available).
+- `--full` with no bundle exits non-zero with an explanation rather than
+  installing a partial stack. See the gap note below.
+
 ## Prerequisites
 
 - Rust toolchain installed (`stable`)
@@ -138,6 +159,76 @@ For a containerized two-machine-shaped example, see
 `flow --remote-addr` against it across the compose network, closer to a
 real multi-host topology than loopback.
 
+
+## Full bundle publication (gap)
+
+`scripts/release_bundle.sh` builds the full stack: the `ghost-link` release
+binary, the Go `control-plane` binary, the built React frontend in
+`ghostlink_gui_modern/dist` (copied to `<out>/gui/dist`), and a `SHA256SUMS`
+covering all of them. Unsigned mode is fine for local testing:
+
+```bash
+bash scripts/release_bundle.sh ./artifacts/release unsigned
+# -> ./artifacts/release/{ghost-link,control-plane,gui/dist,...,SHA256SUMS}
+```
+
+**What the GitHub release actually publishes today is not that bundle.**
+`.github/workflows/release-artifacts.yml` attaches only
+`ghost-link-<suffix>*`, `SHA256SUMS-<suffix>*` and `sbom.spdx.json`; the
+control-plane binary and `gui/` are not attached (verified against the
+v3.0.1 release asset list). So a bare `install.sh --full` cannot work from
+the release yet: it exits non-zero with the exact build/install commands
+instead of installing a partial stack.
+
+Workarounds:
+
+```bash
+# 1. Build the full bundle on a machine with Rust, Go and Node.js
+bash scripts/release_bundle.sh ./artifacts/release unsigned
+sh install.sh --full --bundle-dir ./artifacts/release
+
+# 2. Or distribute it as an archive you trust
+tar -czf ghostlink-full-ubuntu-latest.tar.gz -C ./artifacts/release .
+sh install.sh --full --bundle-file ./ghostlink-full-ubuntu-latest.tar.gz
+```
+
+Suggested release change (not applied here -- outside this change's file
+ownership): add the built `control-plane-<suffix>` and `gui/**` assets to
+the `files:` list in `.github/workflows/release-artifacts.yml` so
+`install.sh --full` works from the one-line URL. Until then, document the
+build step (this section) rather than implying a full release asset exists.
+
+Verify an install (clean temp dir, real start/stop, ephemeral ports) with:
+
+```bash
+tests/installer/smoke_install.sh --bundle ./artifacts/release --with-cli
+```
+
+## Cluster join vs worker start (v3.0.1)
+
+Older docs and notes use `ghost-link cluster join --coordinator ... --rpc-port ...`
+and `ghost-link worker start --rpc-port ...`. Those subcommands do not exist:
+both exit 2 with `unknown command` and the usage list. Use the real commands:
+
+| Intent | v3.0.1 command | Notes |
+|---|---|---|
+| Worker / participant stays up and advertises | `ghost-link listen <node-id>` | Discovery listener service loop; replies to broadcast joins. `--once` replies once and exits. |
+| Coordinator / one-shot discovery | `ghost-link join [<node-id>]` | Broadcasts a join frame, prints replies, exits. Not a daemon. |
+| Single-host validation | `ghost-link cluster-start <n> <base_port>` | Starts `n` local listeners and runs the join/reply check. Verified: `cluster-start 2 46111` exits 0 with `Cluster-start validation passed: 2 replies across 2 local nodes`. |
+| OpenAI-compatible API | `ghost-link serve <host> <port>` | e.g. `serve 127.0.0.1 8003`; the control plane on `:8000` proxies to it. |
+
+Port clarifications:
+- Discovery/join uses UDP **45885** (see `ghost-link listen --help` /
+  `ghost-link join --help`), not the RPC tensor port.
+- `--rpc-port 50052` (and `rpc_port + 1000` for the ggml-rpc worker,
+  `+ 2000` for the HMAC auth port) is the distributed tensor-execution
+  port; it is unrelated to discovery. Don't pass it to `listen`/`join`.
+- The control plane (`:8000`) is the browser-facing gateway; the Rust API
+  (`:8003`) is internal. Direct browser calls to `:8003` fail CORS/route
+  restrictions.
+
+`docs/QUICKSTART.md` uses this pair: coordinator `serve` (or the full-stack
+launcher) + worker `listen`, with `join` for discovery.
 
 ## Production Status & Hardening Caution
 

@@ -125,15 +125,22 @@ already on it. Source for both lives at
 shell if you'd rather not blind-trust a one-liner, that's a reasonable
 instinct.
 
-**What this does *not* give you**: the Go `control-plane` gateway or the
-built React GUI aren't published as standalone release assets today — only
-the `ghost-link` binary, its checksums, and an SBOM are (see
-[`scripts/release_bundle.sh`](scripts/release_bundle.sh)). The one-line
-install gets you the CLI and OpenAI-compatible API server; for the full
-browser GUI, use the build-from-source or Docker paths below. Release
-binaries cover x86_64 and arm64 on Linux and macOS and x86_64 on Windows;
-both install scripts detect the host architecture and fetch the matching
-tarball.
+**Default vs full stack.** The one-liner above is CLI-only: `ghost-link`
+plus its checksums and an SBOM — not the Go `control-plane` gateway or the
+built React GUI. For the full stack (CLI + control-plane + GUI +
+`ghostlink-studio.sh` start/stop launcher), add `--full` and point it at a
+full bundle:
+
+```bash
+bash scripts/release_bundle.sh ./artifacts/release unsigned   # needs Rust, Go, Node.js
+sh install.sh --full --bundle-dir ./artifacts/release
+```
+
+Note the publishing gap: GitHub releases v3.0.1 are CLI-only — the release
+workflow doesn't attach `control-plane` or `gui/` yet — so `--full` needs a
+bundle you build or receive (see
+[DEPLOYMENT.md](docs/DEPLOYMENT.md#full-bundle-publication-gap)). No
+installer downloads models or weights.
 
 ### Build from source (full stack, including the GUI)
 
