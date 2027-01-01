@@ -7768,31 +7768,31 @@ fn start_openai_api_server(port: u16, host: &str) -> Result<()> {
                         .as_ref()
                         .map(|m| m.system_memory_gb)
                         .unwrap_or(0.0);
-                    let input = placement_policy::PlacementInput {
-                        mode: Some(mode),
-                        distributed_inference: backend.settings.distributed_inference,
-                        require_cluster_offload: require_offload,
+                    let peer_inputs: Vec<placement_policy::PlacementPeer> = peers
+                        .into_iter()
+                        .map(|peer| placement_policy::PlacementPeer {
+                            node_id: peer.node_id,
+                            vram_gb: peer.vram_gb,
+                            system_memory_gb: peer.system_memory_gb,
+                            rpc_port: Some(peer.addr.port()),
+                            // discover_rpc_peers(_with_policy) already applied
+                            // the build-fingerprint policy; secret admission is
+                            // applied below, best-effort, as before.
+                            build_ok: true,
+                            admitted: true,
+                        })
+                        .collect();
+                    LoadPolicy::Decided(placement_policy::decide_load_policy(
+                        mode,
+                        backend.settings.distributed_inference,
+                        require_offload,
                         model_size_gb,
-                        local_vram_gb: local_vram,
-                        local_system_memory_gb: local_system_memory,
-                        ctx_tokens: native_engine::NativeEngineClient::running_ctx_size(),
-                        ngl: backend.settings.ngl,
-                        peers: peers
-                            .into_iter()
-                            .map(|peer| placement_policy::PlacementPeer {
-                                node_id: peer.node_id,
-                                vram_gb: peer.vram_gb,
-                                system_memory_gb: peer.system_memory_gb,
-                                rpc_port: Some(peer.addr.port()),
-                                // discover_rpc_peers(_with_policy) already applied
-                                // the build-fingerprint policy; secret admission is
-                                // applied below, best-effort, as before.
-                                build_ok: true,
-                                admitted: true,
-                            })
-                            .collect(),
-                    };
-                    LoadPolicy::Decided(placement_policy::decide_placement(&input))
+                        local_vram,
+                        local_system_memory,
+                        native_engine::NativeEngineClient::running_ctx_size(),
+                        backend.settings.ngl,
+                        peer_inputs,
+                    ))
                 }
             }
         };

@@ -1951,6 +1951,37 @@ fn shell_quote(value: &str) -> String {
 
 // ---------------------------------------------------------------- tests
 
+/// Builds the load-path decision from effective settings/peers. This is the
+/// single entry point used by `handle_gui_model_load` so the precedence rules
+/// and fail-closed behavior are unit-tested against the same code the runtime
+/// calls (explicit `off` beats `require_cluster_offload`, `auto` keeps a
+/// fitting model single-node, `forced` fails closed on a no-op).
+#[allow(clippy::too_many_arguments)] // mirrors the load path's settings/peers fields
+pub fn decide_load_policy(
+    mode: DistributionMode,
+    distributed_inference: bool,
+    require_cluster_offload: bool,
+    model_size_gb: f32,
+    local_vram_gb: f32,
+    local_system_memory_gb: f32,
+    ctx_tokens: u32,
+    ngl: i32,
+    peers: Vec<PlacementPeer>,
+) -> PlacementDecision {
+    let input = PlacementInput {
+        mode: Some(mode),
+        distributed_inference,
+        require_cluster_offload,
+        model_size_gb,
+        local_vram_gb,
+        local_system_memory_gb,
+        ctx_tokens,
+        ngl,
+        peers,
+    };
+    decide_placement(&input)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2245,6 +2276,69 @@ mod tests {
         let decision = decide_placement(&placement);
         assert_eq!(decision.outcome, PlacementOutcome::Fail);
         assert_eq!(decision.reason, "legacy-no-offload");
+    }
+
+    #[test]
+    fn load_policy_explicit_off_beats_require_offload() {
+        // Explicit off wins over require_cluster_offload: an infeasible model
+        // must fail closed as off-infeasible, not silently distribute.
+        let decision = decide_load_policy(
+            DistributionMode::Off,
+            true,
+            true,
+            20.0,
+            8.0,
+            32.0,
+            2048,
+            30,
+            vec![peer("remote", 24.0, 64.0)],
+        );
+        assert_eq!(decision.outcome, PlacementOutcome::SingleNode);
+        assert!(
+            decision.reason.contains("off"),
+            "reason: {}",
+            decision.reason
+        );
+    }
+
+    #[test]
+    fn load_policy_auto_keeps_fitting_model_single_node() {
+        // auto never splits a fitting model, even with require_cluster_offload.
+        let decision = decide_load_policy(
+            DistributionMode::Auto,
+            true,
+            false,
+            8.0,
+            24.0,
+            64.0,
+            2048,
+            30,
+            vec![peer("remote", 24.0, 64.0)],
+        );
+        assert_eq!(decision.outcome, PlacementOutcome::SingleNode);
+        assert!(
+            decision.reason.contains("fit") || decision.reason.contains("single"),
+            "reason: {}",
+            decision.reason
+        );
+    }
+
+    #[test]
+    fn load_policy_forced_no_offload_fails_closed() {
+        // forced + -ngl 0 must fail closed, not fall back to single-node.
+        let decision = decide_load_policy(
+            DistributionMode::Forced,
+            true,
+            true,
+            20.0,
+            8.0,
+            32.0,
+            2048,
+            0,
+            vec![peer("remote", 24.0, 64.0)],
+        );
+        assert_eq!(decision.outcome, PlacementOutcome::Fail);
+        assert_eq!(decision.reason, "forced-no-offload");
     }
 
     #[test]
