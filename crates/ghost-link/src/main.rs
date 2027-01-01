@@ -408,6 +408,10 @@ fn env_default_bool(key: &str, fallback: bool) -> bool {
 #[derive(Debug, PartialEq)]
 enum CliCommand {
     Plan,
+    PlanRun(placement_plan::PlanCli),
+    PlanHelp,
+    Tune(tune_model::TuneOptions),
+    TuneHelp,
     Join {
         node_id: String,
     },
@@ -467,6 +471,20 @@ struct DoctorOptions {
 fn execute_command(command: CliCommand) -> Result<()> {
     match command {
         CliCommand::Plan => print_plan()?,
+        CliCommand::PlanRun(cli) => {
+            let code = placement_plan::execute_plan(&cli);
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
+        CliCommand::PlanHelp => print_plan_usage(),
+        CliCommand::Tune(options) => {
+            let code = tune_model::execute_tune(&options);
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
+        CliCommand::TuneHelp => print_tune_usage(),
         CliCommand::Join { node_id } => print_join(&node_id)?,
         CliCommand::Listen { node_id, once } => print_discovery_listener(&node_id, once)?,
         CliCommand::StageWorker { bind } => print_stage_worker(&bind)?,
@@ -519,7 +537,28 @@ where
     };
 
     match command.as_str() {
-        "plan" => Ok(CliCommand::Plan),
+        "plan" => {
+            let rest: Vec<String> = args.collect();
+            if rest.iter().any(|arg| arg == "--help" || arg == "-h") {
+                return Ok(CliCommand::PlanHelp);
+            }
+            if rest.is_empty() {
+                // Keep the original no-argument demo behaviour.
+                return Ok(CliCommand::Plan);
+            }
+            let cli = placement_plan::PlanCli::parse(rest)
+                .map_err(|message| anyhow::anyhow!("{message}"))?;
+            Ok(CliCommand::PlanRun(cli))
+        }
+        "tune" => {
+            let rest: Vec<String> = args.collect();
+            if rest.iter().any(|arg| arg == "--help" || arg == "-h") {
+                return Ok(CliCommand::TuneHelp);
+            }
+            let options = tune_model::TuneOptions::parse(rest)
+                .map_err(|message| anyhow::anyhow!("{message}"))?;
+            Ok(CliCommand::Tune(options))
+        }
         "join" => Ok(CliCommand::Join {
             node_id: args
                 .next()
@@ -1250,6 +1289,9 @@ fn print_help() {
     println!();
     println!("Commands:");
     println!("  plan      - Generate layer placement plan across nodes");
+    println!("  plan <model> [--ctx N] [--peer id:vram,ram[:build]] [--json]");
+    println!("            - Dry-run load plan: per-node layer shares, VRAM/RAM, warnings");
+    println!("  tune --model <gguf> [options] - Capped TTFT/decode sweep with memory guard");
     println!("  join [id] - Broadcast discovery frame to join cluster");
     println!("  listen [id] [--once] - Reply to UDP discovery requests");
     println!("  gui [args...] - Launch vendored Mohawk GUI (Python/PyQt6)");
@@ -1292,6 +1334,76 @@ fn print_help() {
     println!("  $ ghost-link probe workstation-a --full");
     println!("  $ ghost-link flow iprada-16gb zenbook-32gb 32 32 64 4 tcp");
     println!("  $ ghost-link flow iprada-16gb zenbook-32gb 32 32 64 4 inmem");
+}
+
+fn print_plan_usage() {
+    println!(
+        "ghost-link plan <model> [options]
+
+Dry-run load plan: estimates where a GGUF's layers would go on the local host
+plus any peers you name, using GGUF metadata, file size, and the same capacity
+weighting as the real loader. Loads nothing and changes nothing.
+
+Usage:
+  ghost-link plan <model.gguf> [--ctx <tokens>] [--kv-dtype f16|f32|q8_0]
+                  [--peer <id>:<vram_gb>,<ram_gb>[:<build>]]... [--json] [--out <path>]
+
+Options:
+  --ctx <tokens>        context to plan for (default 4096)
+  --kv-dtype <dtype>    KV cache element size used for the estimate (default f16)
+  --peer <spec>         additional node: id:vram_gb,ram_gb[:build_commit]; repeatable
+  --json                print the plan as JSON instead of text
+  --out <path>          also write the JSON plan to <path>
+  -h, --help            show this help
+
+Exit codes: 0 ok (warnings are not failures), 2 model/metadata/settings error,
+3 insufficient capacity.
+
+Examples:
+  ghost-link plan models/qwen.gguf --ctx 8192
+  ghost-link plan models/qwen.gguf --peer desk-mini:24,64 --json
+  ghost-link plan models/qwen.gguf --peer desk-mini:24,64:da296d6 --out plan.json"
+    );
+}
+
+fn print_tune_usage() {
+    println!(
+        "ghost-link tune --model <gguf> [options]
+
+Capped, explainable sweep of llama-server configs on this machine (and optional
+--peer cluster via -ts). Measures TTFT and decode with one fixed prompt and
+fixed output length, checks memory before every launch, and recommends one
+config. It never changes defaults or a runtime policy.
+
+Usage:
+  ghost-link tune --model <model.gguf> [--ctx <tokens>] [--kv-dtype <dtype>]
+                  [--runs <n>] [--max-configs <n>] [--max-tokens <n>]
+                  [--prompt-chars <n>] [--llama-server <path>]
+                  [--peer <id>:<vram_gb>,<ram_gb>[:<build>]]...
+                  [--vary-batch] [--vary-threads] [--dry-run] [--json] [--out <path>]
+
+Options:
+  --ctx <tokens>        context for every config (default 4096)
+  --kv-dtype <dtype>    KV cache dtype: f16, f32, q8_0 (default f16)
+  --runs <n>            timed runs per config (default 2)
+  --max-configs <n>     cap on configs tried (default 6, hard max 24)
+  --max-tokens <n>      output tokens per run (default 64)
+  --prompt-chars <n>    fixed prompt length in characters (default 1200)
+  --llama-server <path> llama-server binary to use
+  --peer <spec>         extra node for -ts splits, id:vram_gb,ram_gb[:build]
+  --vary-batch          also try 2x batch (dropped if the cap is hit)
+  --vary-threads        also try more threads (dropped if the cap is hit)
+  --dry-run             print the plan/configs and memory verdicts, measure nothing
+  --json                print the report as JSON instead of text
+  --out <path>          also write the JSON report to <path>
+  -h, --help            show this help
+
+Exit codes: 0 ok (including a documented dry run), 2 model/settings error,
+3 cannot plan a distributed run (insufficient capacity).
+
+The sweep is capped and is not a search optimizer. Speculative decoding,
+continuous rebalancing, and mid-token migration are out of scope here (W3b)."
+    );
 }
 
 fn print_flow(opts: FlowOptions) -> Result<()> {
@@ -16335,6 +16447,7 @@ mod mcp_bridge;
 mod native_engine;
 mod ollama;
 mod otel;
+mod placement_plan;
 mod recall;
 mod rpc_cluster;
 mod rpc_tls;
@@ -16347,6 +16460,7 @@ mod title;
 mod tls;
 mod toolselect;
 mod trace;
+mod tune_model;
 mod vllm;
 mod workspace;
 

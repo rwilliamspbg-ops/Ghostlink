@@ -536,3 +536,124 @@ llama-server -m models/Meta-Llama-3.1-8B-Instruct-IQ3_M.gguf \
   --host 127.0.0.1 --port 8081 -c 16384 -np 1 -t 8 -fa on -b 512 -ub 128 \
   -ctk q8_0 -ctv q8_0 -ngl 60
 ```
+
+---
+
+## Load planning and capped sweeps (`ghost-link plan`, `ghost-link tune`)
+
+Two offline commands sit alongside the existing manual workflow. Both are
+dry-run/measurement tools: `plan` changes nothing and starts nothing, and
+`tune` only ever launches an explicit `llama-server` command line of your
+choosing. Neither writes a runtime policy or moves layers while serving.
+
+### `ghost-link plan <model>` — deterministic dry-run load plan
+
+```bash
+ghost-link plan models/q.gguf
+ghost-link plan models/q.gguf --ctx 8192 --kv-dtype q8_0
+ghost-link plan models/q.gguf --peer desk-mini:24,64 --peer gpu-box:48,128:abc1234
+ghost-link plan models/q.gguf --json --out /tmp/plan.json
+```
+
+It reads the GGUF header only (never the tensors), sizes weights from the file
+and KV from the architecture, then allocates whole layers across the local host
+and the peers you name using the same capacity weighting as the real loader
+(`compute_tensor_split`: VRAM-weighted when a node has VRAM, otherwise 0.5 ×
+RAM, floored at 0.1; local first). If the proportional split would over-commit
+a node, it falls back to a greedy free-capacity fill and says so in the output.
+
+What the output contains: per-node layers/weights/KV/total/capacity/headroom,
+the resulting `-ngl` and `-ts`, whether a single node is plausible (and why not
+if not), a warning list, a recommended next command (`ghost-link tune`), and an
+example `llama-server` line with `--rpc` placeholders for peers.
+
+Exit codes: `0` ok (warnings are not failures), `2` model/metadata/settings
+error, `3` insufficient capacity. A plan that cannot fit anywhere is an error,
+never a silent single-node fallback.
+
+Warnings you will see, and what they mean:
+
+- `no-peers` — single-host plan; no remote capacity was considered.
+- `single-node-infeasible` — the local node cannot hold the model at this
+  context/KV dtype, so the plan uses peers. This is a warning, not a
+  recommendation to ignore the distributed case.
+- `build-unverified` — peer build ids were not supplied, or this host's
+  llama.cpp build could not be determined; compatibility was not checked.
+- `build-mismatch` — a peer was built with a different llama.cpp commit than
+  this host. Mismatched builds have returned corrupted output on real hardware
+  while reporting healthy; verify before running.
+- `ngl-0` — the local node holds 0 layers, so `-ngl 0` keeps everything on the
+  coordinator.
+- `cpu-only` — no VRAM reported for the local node, so planning assumes
+  CPU-resident layers. If there is an iGPU, note that offloading can duplicate
+  weights into device-local memory on some backends; measure before trusting it.
+- `ctx-assumed` / `head-dim-derived` — metadata lacked `context_length` or
+  `attention.head_dim`, so the value was assumed or derived
+  (`embedding_length / head_count`).
+
+Estimation rules (all printed with the plan): weights = file size
+(`BYTES_PER_GB = 1e9`); KV = `2 * n_layer * n_head_kv * head_dim * bytes_per_element`
+where f16 = 2 B, f32 = 4 B, q8_0 = 0.5 B (deliberately conservative); per-node
+capacity = VRAM, or 90% of system RAM for CPU-resident layers. The q8_0
+approximation and the 90% RAM ratio are the two places this can be off; the
+`tune` measurements are the check.
+
+### `ghost-link tune --model <gguf>` — capped, explainable sweep
+
+```bash
+ghost-link tune --model models/q.gguf --runs 2 --max-configs 6
+ghost-link tune --model models/q.gguf --ctx 8192 --max-tokens 64 --prompt-chars 1200
+ghost-link tune --model models/q.gguf --vary-batch --vary-threads --max-configs 12
+ghost-link tune --model models/q.gguf --dry-run        # no server, no timings
+ghost-link tune --model models/q.gguf --json --out /tmp/tune.json
+```
+
+It builds a fixed candidate list (`-ngl` 0, quarter/half/three-quarter/full,
+then `-1` for full offload, plus optional batch/thread variants), caps it at
+`--max-configs` (default 6, hard maximum 24), and for each config estimates
+memory, checks it against free RAM (and reported VRAM) before launching, then
+runs `--runs` requests with one fixed prompt (`--prompt-chars`, default 1200)
+and `--max-tokens` (default 64) at temperature 0 with `cache_prompt: false`.
+TTFT is wall time to the first content token; prefill/decode come from
+llama.cpp's `timings` (`prompt_per_second` / `predicted_per_second`). Each
+config is a separate `llama-server` process on a loopback port with its own log
+on failure.
+
+The report shows load time, TTFT, prefill, decode, server RSS after load, and a
+status per config (`ok` / `skipped` with the reason / `failed`), then one
+recommendation: the highest measured decode, except that when the runner-up is
+within 3% it prefers the lower-memory config and says so (`within_noise_of`).
+The recommendation includes the exact rerun command and a rationale. It never
+changes defaults, never picks a backend implicitly, and never switches layers
+mid-run.
+
+Memory guard: before each launch it compares the estimate
+(CPU-layer weights + KV + 0.5 GB overhead, plus assumed iGPU duplication when no
+VRAM is reported) against free RAM minus `--min-free-gb` (default 1 GB), and
+the GPU estimate against reported VRAM. Refusals are recorded as `skipped` with
+the reason — never launched, never silently retried with different settings.
+
+If no `llama-server` is found (or `--dry-run` is passed), `tune` prints the
+config table with memory verdicts and exact commands, marks every row
+`skipped`, and states that no timings exist. That is a dry run, not a
+measurement.
+
+### What was measured in this environment, and what was not
+
+Measured here: the plan/split/warning logic and the full tune loop (spawn,
+readiness, TTFT, timings, memory guard, recommendation) using a metadata-only
+GGUF fixture and a loopback stub `llama-server` that returns synthetic
+timings, on CPU, no GPU. Negative paths verified: missing model and invalid
+options exit 2, insufficient capacity exits 3 with the shortfall, and a model
+larger than the machine is skipped by the tune memory guard rather than
+launched.
+
+Not measured: any real model, any real `llama-server` build, real VRAM/RAM
+usage, and any GPU numbers. No GGUF, `llama-server`, or GPU was available in
+this environment. The stub's timings are synthetic and must not be quoted as
+throughput. Real-model tuning remains to be done on the reference hardware
+(where `docs/LOCAL_INFERENCE_TUNING.md` has the earlier manual 8B IQ3_M pair
+numbers) before any of these estimates are treated as measurements for a real
+model. This command set does not implement `off`/`auto`/`forced` runtime
+policy, continuous rebalancing, mid-token migration, or speculative decoding
+(W3b owns those).
