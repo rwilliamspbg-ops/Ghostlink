@@ -144,3 +144,43 @@ llama.cpp flag acceptance (e.g. `-ts`, `-ctk/-ctv` on a specific build), and
 anything GPU-related. The stub timings are synthetic. Those remain open and must
 be measured on the reference hardware (see the earlier manual numbers in
 `docs/LOCAL_INFERENCE_TUNING.md`) before being quoted as results.
+## 6. W3b: optional `distribution_mode` and `doctor --distributed`
+
+New optional setting `distribution_mode` = `off | auto | forced`. When the key
+is absent (or `null`), behavior is exactly the legacy
+`distributed_inference` bool / `require_cluster_offload` semantics: no default
+change.
+
+Precedence (explicit `distribution_mode` wins over the legacy flags):
+
+1. `off`: single-node. If the model does not fit locally, the decision fails
+   closed (`mode-off-infeasible`) instead of silently distributing; this beats
+   `require_cluster_offload` (explicit `off` is authoritative).
+2. `auto` (v1, safe): single-node when the model fits locally; distributed only
+   when single-node is infeasible or explicitly required
+   (`distributed_inference` or `require_cluster_offload`). A fitting model is
+   never split for an assumed speedup; no split-speedup threshold exists.
+3. `forced`: distributed required; fails closed when peers are missing,
+   build IDs mismatch (unless `rpc_allow_unknown_build_id`), offload is a no-op
+   (`-ngl 0`, split total zero, or remote share below the 1% minimum), or no
+   valid split exists. `require_cluster_offload` is satisfied by `forced` and
+   does not override `off`/`auto` (with `auto`, it acts as "explicitly
+   required"; with `off`, `off` wins).
+
+`auto` never guesses throughput: a fitting model stays single-node, and a
+measured split-speedup threshold, if ever added, must be opt-in.
+
+`ghost-link doctor --distributed [--model <gguf>]` adds a `distributed` area to
+the existing doctor JSON/text (and `"skip"` counts), covering peer discovery,
+build IDs, TLS/admission, aggregate VRAM/RAM, the W3a split plan via `--model`,
+`-ngl 0`/no-op detection, and a recommendation. Without `--model` it reports
+cluster readiness/limitations and states that a model-specific plan needs
+`--model` (split-plan/no-op checks are `SKIP`). `--local-vram`/`--local-ram`
+override reported capacity for fixtures/CI; `--json` writes the report and
+nonzero exit signals a failed check under `--strict`/distributed failure.
+
+Not measured here: real model latency/throughput, real VRAM/RAM use, GPU
+behavior, and live load-path enforcement of `distribution_mode`. The decision
+policy lives in `placement_policy::decide_placement` and is exercised by the
+doctor/unit tests; enforcing it in the live load path (GUI auto-placement) is a
+follow-up, with no throughput claims in this slice.
