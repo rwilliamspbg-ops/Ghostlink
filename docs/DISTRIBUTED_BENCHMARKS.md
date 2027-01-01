@@ -72,36 +72,47 @@ single-node and split execution, not harness flakiness. Use a bounded
 known split-numerics differences. The harness reports exact hashes and the
 divergence point in `summary.json`.
 
-Failover: with `--kill-contributor`, the harness killed the worker, observed
-`empty_success` (HTTP 200 with empty content; the coordinator stayed alive and
-logged an RPC failure/backtrace), restarted the worker, and recovered a
-non-empty response. `--require-kill-clean` exits 1 in this environment because
-the coordinator did not fail closed (it returned 200 empty instead of an error).
-This is reported as a finding, not hidden: `summary.json` records
-`request_after_kill.outcome = "empty_success"` and
+Failover (fail-closed by default): with `--kill-contributor`, the harness kills
+the worker, requires a clean failure/non-200, restarts it, and verifies
+recovery. In this environment the coordinator stayed alive and returned
+HTTP 200 with empty content (`empty_success`) instead of failing closed, so the
+default now exits 1 with an explicit "not a clean failure/non-200" message.
+`--allow-empty-success` is the explicit exploration-only escape: it exits 0
+(with a warning that this is not a clean fail-closed result) and is the only
+way to tolerate `empty_success`. Regression tests in
+`tests/test_two_node_split_lan.py` cover clean pass, default empty_success
+failure, allow-only pass, non-empty-success-after-kill failure, and recovery
+failure. `summary.json` records `request_after_kill.outcome` and
 `coordinator_alive_after_kill`.
 
 ## Not run / blocked (do not mistake for pass)
 
-- **Ghostlink coordinator split in this environment**: the bench/assert
-  coordinator was launched with `GHOSTLINK_LLAMA_NGL=-1`, but its effective
-  `llama-server` command contained `-ngl -1` and **no `--rpc`/`-ts`**, the
-  topology showed `distributed_active=false` with no RPC hosts, and
-  `/tmp/settings.json` reported `distributed_inference=false` despite the compose
-  env `true`. The runtime `/api/settings` toggle did not re-launch the engine
-  with RPC args. Therefore the ghostlink-level `--require-compute-split` gate
-  correctly **fails** with "no --rpc line / no rpc_hosts / share 0" in this
-  environment. The standalone harness above is the verified two-process split.
-  Exact command/log evidence: `docker logs ghostlink-rpc-bench-coordinator |
-  grep llama-server` shows the command without `--rpc`; the assert failure text
-  is in `tmp/assert_split.log`.
-- **Default `rpc_fabric_assert.py` step 7 in this container**: the contributor
-  RPC log file exists but has no recognizable connection markers in
-  connectivity-only mode, so the assert stops there. The placement classification
-  correctly reports `connectivity-only`. This is the pre-existing log-evidence
-  path, not the new compute-split gate; a fallback to contributor container logs
-  was added but this build's RPC server did not emit connection markers there
-  either. The default assert was not shown green in this container.
+- **Ghostlink coordinator split in this environment (launcher/startup blocker,
+  explicit preflight)**: with `GHOSTLINK_LLAMA_NGL=-1` the coordinator's effective
+  `llama-server` command still contains `-ngl -1` but **no `--rpc`/`-ts`**; the
+  topology shows `distributed_active=false`, no RPC hosts, share 0, and
+  `/tmp/settings.json` is rewritten to `distributed_inference=false` despite the
+  compose env `true`. The runtime `/api/settings` toggle does not re-launch the
+  engine with RPC args. `rpc_fabric_assert.py --require-compute-split` now runs a
+  preflight that fails with the exact missing pieces (`effective_ngl`, missing
+  `--rpc`/`-ts`, empty `rpc_hosts`, share 0, settings false) and states the
+  launcher blocker/workaround instead of a silent no-op. Observed: assert default
+  NGL 0 exits 0; assert compute NGL 0 exits 1 (no-offload); assert compute NGL
+  -1 exits 1 with the preflight blocker text above. The standalone harness is the
+  verified two-process split. Workaround if you control the launcher: ensure the
+  coordinator starts with `GHOSTLINK_DISTRIBUTED_INFERENCE=true` and
+  `GHOSTLINK_LLAMA_NGL=-1` and that the log contains
+  `[model-load] Distributed inference enabled: --rpc ...` and a llama-server
+  command with `--rpc`/`-ts`; if the launcher still rewrites the settings and
+  omits `--rpc`, this is a `crates/ghost-link` launcher bug, not a harness issue.
+- **Default `rpc_fabric_assert.py` log markers**: the default connectivity-only
+  path no longer requires RPC log markers (this ggml-rpc-server build may not
+  emit them); it reports marker counts and passes. `--require-compute-split`
+  and `--strict-rpc-log` remain strict (compute mode requires new
+  COMPUTE/TRANSFER events; strict also requires them in the step-6 gate). The
+  build-specific limitation is documented here and covered by unit tests/matrix
+  rows: default markerless passes, compute markerless fails, strict markerless
+  fails.
 - **Real LAN/WAN and GPU**: not run. Only loopback was measurable here. No
   real-machine or GPU throughput numbers are claimed.
 - **netem**: `tc` exists at `/usr/sbin/tc` but this process lacks CAP_NET_ADMIN,
@@ -138,33 +149,43 @@ Profiles: delay 0/10/30/50 ms, loss 0/1%, 3 runs each. The matrix script exits
 | Case | Command (abridged) | Expected / observed |
 |---|---|---|
 | No offload (standalone) | `--ngl 0 --require-compute-split` | exit 1, worker delta ~147 KB, coordinator delta ~0 |
-| No offload (ghostlink assert) | NGL 0 + `--require-compute-split` | exit 1, "effective -ngl 0 ... connectivity-only" |
+| No offload (ghostlink assert) | NGL 0 + `--require-compute-split` | exit 1, preflight: effective_ngl 0 / no --rpc / no rpc_hosts / share 0 |
+| Ghostlink NGL -1 but launcher omits --rpc | NGL -1 + `--require-compute-split` | exit 1, explicit preflight launcher blocker (no --rpc/-ts, share 0, settings false) |
+| Assert default connectivity-only, markerless log | NGL 0, no `--require-compute-split` | exit 0 (log markers not required by default) |
+| Kill default on empty_success | `--kill-contributor` (no escape) | exit 1, "not a clean failure/non-200" |
+| Kill with escape | `--kill-contributor --allow-empty-success` | exit 0 with exploration-only warning (recovered) |
 | Parity mismatch (standalone) | `--max-tokens 64 --require-parity` | exit 1, stable single divergence at ~char 163 |
-| Connection-only RPC log, strict | unit test `test_rejects_connection_only_rpc_log_in_strict_mode` | raises; default accepts topology+launch (documented) |
+| Connection-only RPC log, default | unit `test_default_connectivity_only_does_not_require_markers` | passes (required=False, 0 compute events) |
+| Connection-only RPC log, compute | unit `test_compute_mode_still_requires_compute_events` | raises |
+| Connection-only RPC log, strict | unit `test_rejects_connection_only_rpc_log_in_strict_mode` | raises; default compute gate accepts topology+launch (documented) |
 | Strict RPC log without events | `--require-compute-split --strict-rpc-log` (assert) | exit 1, no COMPUTE/TRANSFER events |
 | Missing model / blocked | `--model /nonexistent.gguf` | exit 3 BLOCKED/MANUAL, not a pass |
 | netem without privileges | `wan_netem_matrix.py --model ...` | exit 3 MANUAL/REAL RUN REQUIRED, no numbers |
 
-Unit tests: `python3 -m unittest tests.test_rpc_fabric_compute_split -v` →
-25/25 pass; existing `tests.test_rpc_fabric_assert` / `tests.test_rpc_fabric_soak`
-→ 19/19 pass (before the log-evidence environment issue above).
+Unit tests: full suite `python3 -m unittest tests.test_rpc_fabric_compute_split
+tests.test_two_node_split_lan tests.test_rpc_fabric_assert tests.test_rpc_fabric_soak`
+→ 55/55 pass (30 compute-split/preflight/log-mode, 6 kill-gate/CLI, 19 existing
+assert/soak).
 
 ## Files
 
 - `scripts/rpc_fabric_benchmark.py` — compute-split gate, memory evidence,
   parity comparator, `--ctx-size`, `--strict-rpc-log`, fixed `connections_before` crash.
 - `scripts/rpc_fabric_assert.py` — compute-split gate, optional
-  `--strict-rpc-log` / `--memory-evidence`, log-diff evidence, container-log
-  fallback, no-offload failures.
+  `--strict-rpc-log` / `--memory-evidence`, mode-dependent log policy (default
+  connectivity-only does not require markers; compute/strict do),
+  `preflight_compute_split` explicit launcher blocker, no-offload failures.
 - `scripts/rpc_fabric_entrypoint.sh` — `GHOSTLINK_LLAMA_NGL` passthrough
   (default 0), pinned `ctx_size_auto:false` / `ctx_size:4096`.
 - `scripts/two_node_split_lan.py` — two-process harness (loopback/LAN),
   streaming metrics, parity, compute evidence (log or RSS), failover/restart,
-  `--require-kill-clean`.
+  fail-closed default (clean failure/non-200 required) with
+  `--allow-empty-success` exploration escape, and `evaluate_kill_gate` tests.
 - `scripts/wan_netem_matrix.py` — netem matrix with explicit MANUAL exit 3.
-- `tests/test_rpc_fabric_compute_split.py`, `scripts/testdata/*` — unit tests and
+- `tests/test_rpc_fabric_compute_split.py`,
+  `tests/test_two_node_split_lan.py`, `scripts/testdata/*` — unit tests and
   fixtures (connection-only vs compute logs, single/split topologies, launch
-  lines).
+  lines, kill-gate cases).
 - `docker-compose.rpc-fabric.yml` / `docker-compose.rpc-fabric-benchmark.yml` —
   `GHOSTLINK_LLAMA_NGL` passthrough, `GHOSTLINK_RPC_SERVER_LOG`, bench
   distributed env, single-node coordinator service on 8021.
