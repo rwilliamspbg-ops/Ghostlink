@@ -87,30 +87,7 @@ failure. `summary.json` records `request_after_kill.outcome` and
 
 ## Not run / blocked (do not mistake for pass)
 
-- **Ghostlink coordinator split in this environment (launcher/startup blocker,
-  explicit preflight)**: with `GHOSTLINK_LLAMA_NGL=-1` the coordinator's effective
-  `llama-server` command still contains `-ngl -1` but **no `--rpc`/`-ts`**; the
-  topology shows `distributed_active=false`, no RPC hosts, share 0, and
-  `/tmp/settings.json` is rewritten to `distributed_inference=false` despite the
-  compose env `true`. The runtime `/api/settings` toggle does not re-launch the
-  engine with RPC args. `rpc_fabric_assert.py --require-compute-split` now runs a
-  preflight that fails with the exact missing pieces (`effective_ngl`, missing
-  `--rpc`/`-ts`, empty `rpc_hosts`, share 0, settings false) and states the
-  launcher blocker/workaround instead of a silent no-op. Observed: assert default
-  NGL 0 exits 0; assert compute NGL 0 exits 1 (no-offload); assert compute NGL
-  -1 exits 1 with the preflight blocker text above. The benchmark coordinator is
-  now configured distributed=true/NGL=-1 by default (see below) and
-  `rpc_fabric_benchmark.py` runs the same preflight before the compute gate; a
-  bench run with `--skip-single-node --require-compute-split` exits 1 with the
-  exact preflight (no --rpc/-ts, empty rpc_hosts, share 0) even after a
-  coordinator restart and an API settings patch, because the launcher still does
-  not append `--rpc`/`-ts`. The standalone harness is the verified two-process
-  split. Workaround if you control the launcher: ensure the
-  coordinator starts with `GHOSTLINK_DISTRIBUTED_INFERENCE=true` and
-  `GHOSTLINK_LLAMA_NGL=-1` and that the log contains
-  `[model-load] Distributed inference enabled: --rpc ...` and a llama-server
-  command with `--rpc`/`-ts`; if the launcher still rewrites the settings and
-  omits `--rpc`, this is a `crates/ghost-link` launcher bug, not a harness issue.
+- **Ghostlink coordinator split in this environment (launcher fix, explicit preflight)**: the launcher bug that made the coordinator start `llama-server` without `--rpc`/`-ts` is fixed on `perf/launcher-rpc` (see the "Launcher fix" section below): the build-id parser now reads the banner from stderr/any line, and the model-size lookup falls back to the settings `model_path`, so a distributed request with a valid CPU-only peer now produces `--rpc`/`-ts`/`-ot` and a 0.50/0.50 split. Host loopback with two real `ghost-link` processes and the real llama.cpp RPC binaries (`1eaa305`) verified the final `/proc/<pid>/cmdline` contains `--rpc 127.0.0.1:50052 -ts 7.3057,7.3057 -ot ffn=RPC0[...],exps=RPC0[...]` and the topology reports `distributed_active=true`, `rpc_hosts=["127.0.0.1:50052"]`, split 0.50/0.50. The container preflight (`rpc_fabric_assert.py --require-compute-split`) has **not** been re-run in-container: the bench images still carry the pre-fix binary and the test container rootfs is read-only, so rebuild the images and re-run it. `rpc_fabric_assert.py` preflight still fails closed if a rebuilt coordinator omits `--rpc`/`-ts`.
 - **Default `rpc_fabric_assert.py` log markers**: the default connectivity-only
   path no longer requires RPC log markers (this ggml-rpc-server build may not
   emit them); it reports marker counts and passes. `--require-compute-split`
@@ -205,6 +182,54 @@ Unit tests: full suite `python3 -m unittest tests.test_rpc_fabric_compute_split
 tests.test_two_node_split_lan tests.test_rpc_fabric_assert tests.test_rpc_fabric_soak
 tests.test_compose_defaults` → 58/58 pass (30 compute-split/preflight/log-mode,
 6 kill-gate/CLI, 19 existing assert/soak, 3 compose-default regressions).
+
+## Launcher fix: distributed inference must emit --rpc/-ts (W2b)
+
+Root cause (two independent defects, both on the coordinator load path):
+
+1. The build fingerprint was read from the first line of stdout+stderr, but
+   `llama-server` prints the banner to **stderr** with empty stdout. The caller
+   joined the streams with a newline, so the combined text started with an empty
+   line; the parser returned `None`, the peer's build fingerprint was "unknown",
+   and the peer was excluded (fail closed) -> single-node.
+2. The model-size lookup only resolved the requested name under `./models` or an
+   absolute path; the API can load the model configured in `settings.model_path`
+   by name when that path is outside `./models`. The lookup then returned 0 GB,
+   `plan_tensor_classes` saw `model_size_gb == 0` (so "local is tight" was false),
+   emitted an empty `-ot`, and the load fell back to single-node even with a
+   valid peer.
+
+Fix (both in `crates/ghost-link`):
+
+- `native_engine::parse_llama_build_id` scans every line and skips empty lines;
+  `get_llama_build_id` no longer injects a leading newline when stdout is empty.
+  The fingerprint is the commit hash, not the parenthesized build metadata.
+- The model-size block in `main.rs` falls back to `settings.model_path` when no
+  name-relative candidate resolves.
+
+Verification (host loopback, CPU, no GPU; two real `ghost-link` processes and
+real llama.cpp RPC binaries, llama-server `1eaa305`):
+
+- Coordinator `distributed_inference=true`, `ngl=-1`; contributor
+  `contribute_compute=true`, `distributed_inference=false`; both discovered on
+  `127.0.0.1:45885`, RPC port `50052`.
+- After the peer is discovered and admitted (`build_id_status=match`), loading
+  `stories15M-q4_0` produces the final llama-server argv
+  (`/proc/<pid>/cmdline`, port 8080):
+  `--rpc 127.0.0.1:50052 -ts 7.3057,7.3057 -ot ffn=RPC0[127.0.0.1:50052],exps=RPC0[127.0.0.1:50052]`
+  (plus `-ngl -1`), and the topology reports `distributed_active=true`,
+  `rpc_hosts=["127.0.0.1:50052"]`, split 0.50/0.50.
+- Single-node argv (no peers / `distributed_inference=false`):
+  `single_node_argv_omits_rpc_ts_and_ot` asserts no `--rpc`, `-ts`, or `-ot`;
+  the distributed argv test asserts they are present and ordered
+  (`--rpc`, then `-ts`, then `-ot`).
+- `cargo test -p ghost-link`: 672 passed, 0 failed, 6 ignored; integration
+  `flow_remote_addr_executes_across_real_processes` ok.
+- `cargo clippy -p ghost-link --all-targets -- -D warnings`: clean.
+- Not run in-container: the bench images still carry the pre-fix binary and the
+  test container rootfs is read-only, so `rpc_fabric_assert.py
+  --require-compute-split` was not re-run after the fix; rebuild the images and
+  re-run it. GPU/LAN/netem not run.
 
 ## Files
 
