@@ -50,8 +50,18 @@ while [ $# -gt 0 ]; do
 done
 
 [ -n "$BUNDLE" ] || { echo "error: --bundle is required" >&2; exit 2; }
-[ -f "$BUNDLE/ghost-link" ] && [ -f "$BUNDLE/control-plane" ] && [ -f "$BUNDLE/gui/dist/index.html" ] || {
-  echo "error: $BUNDLE is not a full bundle (need ghost-link, control-plane, gui/dist/index.html)" >&2
+# Accept canonical names (release_bundle.sh with no suffix) or
+# platform-suffixed names (a build directory with a suffix).
+has_full=0
+if [ -f "$BUNDLE/ghost-link" ] && [ -f "$BUNDLE/control-plane" ] && [ -f "$BUNDLE/gui/dist/index.html" ]; then
+  has_full=1
+elif ls "$BUNDLE"/ghost-link-* >/dev/null 2>&1 \
+  && ls "$BUNDLE"/control-plane-* >/dev/null 2>&1 \
+  && [ -f "$BUNDLE/gui/dist/index.html" ]; then
+  has_full=1
+fi
+[ "$has_full" -eq 1 ] || {
+  echo "error: $BUNDLE is not a full bundle (need ghost-link/control-plane and gui/dist/index.html; canonical or platform-suffixed names)" >&2
   exit 2
 }
 
