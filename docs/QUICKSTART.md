@@ -2,28 +2,83 @@
 
 Ghostlink is a self-hosted LAN orchestrator that turns machines on your network into a single inference cluster.
 
-## The Happy Path
+## Pick your setup
 
-**Discover peers → Split GGUF weights via `ggml-rpc` → Serve `/v1/chat/completions`**
+| Setup | Install | You get |
+|---|---|---|
+| **CLI-only** (default) | `sh install.sh` | `ghost-link` CLI + OpenAI-compatible API server on `:8003`. No GUI, no control plane. |
+| **Full stack** | `sh install.sh --full --bundle-dir <dir>` (or `--bundle-file` / `--bundle-url`) | `ghost-link` + Go `control-plane` + built React GUI + `ghostlink-studio.sh` start/stop launcher. User-level, no sudo/systemd. |
+| **From source / Docker** | clone + `./launch.sh` or `docker compose up` | Full stack built locally, dev mode, GPU backends. |
 
-### Step 1: Start Ghostlink Coordinator
+There is no model download in any installer: models/weights are never fetched for you.
 
-Start the API and orchestrator on machine 1:
+> **Publishing note (as of v3.0.1):** GitHub release assets are CLI-only
+> (`ghost-link-<platform>`, `SHA256SUMS-<platform>`, `sbom.spdx.json`).
+> `scripts/release_bundle.sh` does build the control-plane and the React GUI,
+> but the release workflow does not attach them yet, so `--full` needs a bundle
+> built with `bash scripts/release_bundle.sh ./artifacts/release unsigned`
+> (requires Rust, Go and Node.js) or another full bundle you trust. See
+> [DEPLOYMENT.md](DEPLOYMENT.md#full-bundle-publication-gap) for the exact gap.
+> On Windows, `scripts/install.ps1 -Full -BundleDir <dir>` does the same with
+> `ghostlink-studio.ps1`.
+
+## Canonical 2-node setup (coordinator + worker)
+
+This is the command pair to use. There is **no** `ghost-link cluster join` and **no**
+`ghost-link worker start` subcommand in v3.0.1 — those names in older docs/notes
+are stale; they exit 2 with the usage message. The real discovery commands are
+`join` (broadcast) and `listen` (service loop).
+
+### Step 1: Coordinator (machine 1) — start the API
+
+CLI-only install:
+
 ```bash
 ghost-link serve 127.0.0.1 8003
 ```
 
-### Step 2: Connect LAN Worker Node(s)
+Full-stack install (control-plane on `:8000` + API on `:8003`, GUI served by the
+control plane). The launcher is printed by the installer; with the default
+`~/.local/bin` install dir:
 
-Start a worker on machine 2 pointing to the coordinator:
 ```bash
-ghost-link cluster join --coordinator 192.168.1.100:8003 --rpc-port 50052
+"$HOME/.local/bin/ghostlink-studio.sh start"        # or: ... start 8000 8003
 ```
-Ghostlink automatically discovers the worker over LAN and registers its compute capacity (VRAM/RAM).
 
-### Step 3: Serve OpenAI-Compatible Chat Inference
+Open http://127.0.0.1:8000/ for the GUI, or use the API directly:
 
-Send inference requests to the coordinator's OpenAI-compatible API endpoint:
+```bash
+curl http://127.0.0.1:8003/health
+```
+
+### Step 2: Worker (machine 2) — advertise/join
+
+On the worker, with the same `ghost-link` binary installed:
+
+```bash
+ghost-link listen node-a
+```
+
+This runs the discovery listener (service loop): it replies to broadcast join
+frames and advertises the node. Leave it running. `--once` makes it reply a
+single time and exit (useful in scripts).
+
+### Step 3: Coordinator — discover the worker
+
+On the coordinator, run the discovery/broadcast command:
+
+```bash
+ghost-link join
+```
+
+It prints the replies it hears, e.g. `- node-a at 192.168.1.101:45885`.
+`join <node-id>` uses that id for the broadcast frame. `join` is a one-shot
+probe, not a daemon.
+
+### Step 4: Serve inference
+
+Send requests to the coordinator's OpenAI-compatible endpoint:
+
 ```bash
 curl http://127.0.0.1:8003/v1/chat/completions \
   -H "Content-Type: application/json" \
@@ -33,38 +88,50 @@ curl http://127.0.0.1:8003/v1/chat/completions \
     "stream": true
   }'
 ```
-Ghostlink offloads model tensor splits across connected nodes automatically via `ggml-rpc`.
 
----
+Ghostlink offloads model tensor splits across connected nodes via `ggml-rpc`.
+This requires a model that is actually present locally (see *Models* below);
+the installer does not provide one.
 
-## 2-Node Reproduce Recipe (Real LAN Hardware)
+The API server writes `$INSTALL_DIR/api_key.txt` on first start. Use its
+contents as a Bearer token (`curl -H "Authorization: Bearer $(cat
+$INSTALL_DIR/api_key.txt)" ...`); the control plane proxies authenticated
+calls on `:8000`. Without a token, `/v1/*` returns 401.
 
-To reproduce the real 2-node distributed inference benchmark from [BENCHMARKS.md](BENCHMARKS.md):
+### Single-host validation (no second machine)
 
-1. **Hardware Setup**:
-   - Coordinator: Windows 11 / Linux host (e.g. laptop with integrated GPU).
-   - Worker: Linux host (e.g. Mini PC or second node).
-2. **Start Contributor on Worker Node**:
-   ```bash
-   ghost-link worker start --rpc-port 50052
-   ```
-3. **Trigger Discovery & Load Model on Coordinator**:
-   ```bash
-   # Discover workers on local LAN subnet
-   curl http://127.0.0.1:8003/api/workers/discover
+```bash
+ghost-link cluster-start 2 46111
+```
 
-   # Post chat request with offload enabled
-   curl http://127.0.0.1:8003/v1/chat/completions \
-     -H "Content-Type: application/json" \
-     -d '{"model": "qwen2.5-1.5b-instruct-q4_k_m.gguf", "messages": [{"role": "user", "content": "Benchmark test"}]}'
-   ```
-4. **Measured Benchmark Results (see `docs/BENCHMARKS.md`)**:
-   - **Qwen2.5 1.5B (1.04 GB)**: ~53.57 tok/s (2-node LAN split).
-   - **Qwen3-Coder 30B (13.58 GB)**: ~1.47–2.52 tok/s (2-node LAN split; enables running models that otherwise hard-OOM on single host).
+Starts two local listeners on loopback and runs the join/reply validation.
+Expected tail: `Cluster-start validation passed: 2 replies across 2 local nodes`
+(exit 0). This is the smoke test for discovery/join before you touch LAN hardware.
 
----
+### Models (no auto-download)
+
+The installer downloads binaries only. Models load from a `models/` directory
+relative to the working directory, or an explicit path configured in
+`ghostlink.toml` / `--config`. If you need a model, fetch it yourself
+(e.g. `huggingface-cli download` or your existing model store); `ghost-link
+serve` will not silently pull multi-GB weights.
+
+## Validate before you trust it
+
+```bash
+ghost-link doctor --strict        # readiness checks; exit non-zero on failures
+ghostlink-studio.sh status       # full-stack install: both processes healthy
+ghostlink-studio.sh logs         # recent logs
+```
+
+`doctor --strict` is the gate: it exits non-zero when a check fails.
+Do not roll out to a cluster with failures. Note that `ghost-link doctor`
+also checks a source checkout (config template, vendored GUI assets), so in
+a standalone full-stack install it may report those as failures even when
+the services are healthy — use `ghostlink-studio.sh status` (both processes
+healthy) as the install gate, and `ghostlink-studio.sh doctor` for health
+plus that advisory report.
 
 ## Experimental / Research Features
 
 *Note: Features like `ghost-link flow`, SPSC ring-buffer channels, and AF_XDP kernel-bypass transport are experimental research components for low-latency framing and pipeline modeling. Synthetic transport numbers (e.g., in-memory ring buffer ns/op or 340k tok/s 64-byte payload throughput) measure transport framing overhead only and do **not** reflect real LLM token inference speed.*
-
