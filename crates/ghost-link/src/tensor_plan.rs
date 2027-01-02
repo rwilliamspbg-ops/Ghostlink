@@ -264,6 +264,24 @@ mod tests {
     }
 
     #[test]
+    fn cpu_only_peer_with_no_local_vram_still_gets_ffn_and_exps_remote() {
+        // The benchmark coordinator is CPU-only (0 GB VRAM) and its peer is RAM-
+        // backed. The plan must still route FFN/experts remotely: requiring local
+        // VRAM here would drop --rpc/-ts and silently fall back to single-node,
+        // which is exactly the launcher bug this guards against.
+        let plan = plan_tensor_classes(0.0, 0.02, 14.6, LatencyProfile::default());
+        let flag = override_flag_value(&plan, "RPC0[172.31.0.11:50052]");
+        assert!(
+            flag.contains("ffn=RPC0[172.31.0.11:50052]"),
+            "CPU-only peer plan must still offload FFN: {flag}"
+        );
+        assert!(
+            flag.contains("exps=RPC0[172.31.0.11:50052]"),
+            "CPU-only peer plan must still offload experts: {flag}"
+        );
+    }
+
+    #[test]
     fn a_slow_peer_is_not_given_latency_sensitive_work() {
         // The latency term. A peer whose RTT exceeds the local CPU penalty trades
         // decode speed for VRAM that was not needed.

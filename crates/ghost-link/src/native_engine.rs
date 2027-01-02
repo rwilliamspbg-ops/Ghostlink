@@ -382,18 +382,62 @@ impl NativeEngineClient {
         }
     }
 
-    /// Parse the short commit hash out of `llama-server --version`'s first
-    /// line, e.g. `"version: 1 (da296d6)\nbuilt with MSVC ..."` -> `da296d6`.
+    /// Parse the commit hash out of `llama-server --version`'s output.
+    ///
+    /// llama.cpp has printed this in more than one shape:
+    ///
+    /// ```text
+    /// version: 1 (da296d6)
+    /// version: 1.3.0-dev (build 1, commit 1eaa305)
+    /// ```
+    ///
+    /// The fingerprint is the *commit hash*, not the whole parenthesized group.
+    /// The newer format embeds build metadata (`build 1`) and the literal word
+    /// `commit`; returning that blob would make two builds of the same commit
+    /// compare unequal (false "mismatch" -> peer excluded -> silent single-node
+    /// fallback) and would make the advertised id unusable in logs. Returns
+    /// `None` when no commit hash is present.
+    ///
+    /// The banner is not guaranteed to be the first line of the combined
+    /// stdout+stderr stream: this build prints it to **stderr** with empty
+    /// stdout, and the caller joins the streams with a newline, so a naive
+    /// "first line" parse would see an empty line and return `None` — which
+    /// disables build-fingerprint checks for every peer and silently drops
+    /// distributed inference. Scan lines and use the first line that carries a
+    /// parseable hash instead.
     fn parse_llama_build_id(version_output: &str) -> Option<String> {
-        let first_line = version_output.lines().next()?;
-        let open = first_line.find('(')?;
-        let close = first_line[open..].find(')')? + open;
-        let hash = first_line[open + 1..close].trim();
-        if hash.is_empty() {
-            None
-        } else {
-            Some(hash.to_string())
+        for line in version_output.lines() {
+            if let Some(hash) = Self::parse_build_id_line(line) {
+                return Some(hash);
+            }
         }
+        None
+    }
+
+    /// Extract the commit hash from one `--version` line, if it has one.
+    fn parse_build_id_line(line: &str) -> Option<String> {
+        let open = line.find('(')?;
+        let close = line[open..].find(')')? + open;
+        let group = line[open + 1..close].trim();
+
+        // Newer llama.cpp: "build 1, commit 1eaa305". Prefer the token after
+        // "commit" over the whole group.
+        let from_commit = group
+            .split(',')
+            .map(str::trim)
+            .find(|part| part.to_ascii_lowercase().starts_with("commit"))
+            .and_then(|part| part.split_whitespace().nth(1));
+
+        let token = from_commit.or_else(|| {
+            group.split_whitespace().find(|candidate| {
+                candidate.len() >= 7 && candidate.chars().all(|c| c.is_ascii_hexdigit())
+            })
+        })?;
+
+        if token.is_empty() || !token.chars().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
+        Some(token.to_string())
     }
 
     /// This node's local `llama.cpp` build fingerprint (the short commit hash
@@ -441,11 +485,18 @@ impl NativeEngineClient {
                         return None;
                     }
                 };
-                let combined = format!(
-                    "{}\n{}",
-                    String::from_utf8_lossy(&output.stdout),
-                    String::from_utf8_lossy(&output.stderr)
-                );
+                let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+                let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+                let combined = if stderr.is_empty() {
+                    stdout
+                } else if stdout.is_empty() {
+                    // Don't inject a leading newline when stdout is empty:
+                    // the banner is on stderr and a naive first-line parse
+                    // would see the empty line instead of the version.
+                    stderr
+                } else {
+                    format!("{stdout}\n{stderr}")
+                };
                 match Self::parse_llama_build_id(&combined) {
                     Some(build_id) => {
                         eprintln!("[llama-build] Detected local llama.cpp build: {build_id}");
@@ -591,9 +642,12 @@ impl NativeEngineClient {
         static SUPPORTS: OnceLock<bool> = OnceLock::new();
         *SUPPORTS.get_or_init(|| {
             let bin = Self::get_llama_server_bin();
-            if bin == "llama-server" || bin == "llama-server.exe" || !Path::new(&bin).exists() {
-                return false;
-            }
+            // Probe even for a bare name like "llama-server": Command::new
+            // resolves it through PATH, and returning false up front for a bare
+            // name would refuse a valid distributed setup where the binary is
+            // installed on PATH rather than at an absolute path. A missing or
+            // unrunnable binary yields Err(NotFound) and is reported as
+            // unsupported, which is accurate.
             match std::process::Command::new(&bin).arg("--help").output() {
                 Ok(out) => {
                     let text = format!(
@@ -1405,6 +1459,101 @@ impl NativeEngineClient {
         None
     }
 
+    /// Builds the extra `llama-server` arguments for a distributed load.
+    ///
+    /// `rpc_servers` is the `--rpc` value (`host:port,host:port`), `tensor_split`
+    /// the `-ts` value, and `tensor_override` the `-ot` value. All three are
+    /// optional. When `rpc_servers` is `None`/empty this returns an empty vector:
+    /// the load is single-node and must not receive `-ts`/`-ot` either, matching
+    /// the prior behavior. Non-empty servers always emit `--rpc`, and `-ts`/`-ot`
+    /// only when their values are non-empty.
+    ///
+    /// Extracted from `load_model_into_slot` so the flag contract is testable
+    /// without a model, a GPU, or a running llama-server.
+    pub(crate) fn distributed_extra_args(
+        rpc_servers: Option<&str>,
+        tensor_split: Option<&str>,
+        tensor_override: Option<&str>,
+    ) -> Vec<String> {
+        let servers = rpc_servers.map(str::trim).filter(|s| !s.is_empty());
+        let Some(servers) = servers else {
+            return Vec::new();
+        };
+        let mut args = vec!["--rpc".to_string(), servers.to_string()];
+        if let Some(split) = tensor_split.map(str::trim).filter(|s| !s.is_empty()) {
+            args.push("-ts".to_string());
+            args.push(split.to_string());
+        }
+        if let Some(ot) = tensor_override.map(str::trim).filter(|s| !s.is_empty()) {
+            args.push("-ot".to_string());
+            args.push(ot.to_string());
+        }
+        args
+    }
+
+    /// Builds the full `llama-server` argv for one model load, including any
+    /// distributed `--rpc`/`-ts`/`-ot` arguments in `extra_args`.
+    ///
+    /// Pure (no process spawn, no filesystem access) so the exact command line a
+    /// distributed load receives can be asserted in a unit test without a model,
+    /// a GPU, or a running llama-server. `load_model_into_slot` builds its child
+    /// command from this function and nothing else, so what is tested here is
+    /// what the child gets.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn llama_server_argv(
+        bin: &str,
+        model_path: &str,
+        alias: &str,
+        host: &str,
+        port: u16,
+        ctx: u32,
+        ngl: i32,
+        threads: usize,
+        parallel_slots: usize,
+        mlock: bool,
+        no_mmap: bool,
+        extra_args: &[String],
+    ) -> Vec<String> {
+        let mut argv = vec![
+            bin.to_string(),
+            "-m".to_string(),
+            model_path.to_string(),
+            "--alias".to_string(),
+            alias.to_string(),
+            "--host".to_string(),
+            host.to_string(),
+            "--port".to_string(),
+            port.to_string(),
+            "-c".to_string(),
+            ctx.to_string(),
+            "-np".to_string(),
+            parallel_slots.to_string(),
+        ];
+        if parallel_slots > 1 {
+            // Only meaningful with more than one slot: lets llama-server
+            // start decoding a newly-admitted request instead of
+            // batching strictly by arrival order.
+            argv.push("--cont-batching".to_string());
+        }
+        // Always pass -ngl, including -1 ("let llama-server decide / offload
+        // all it can" per get_ngl()'s doc comment). Previously this was gated
+        // on `ngl >= 0`, which silently omitted the flag for -1 — and
+        // llama-server defaults -ngl to 0 (CPU-only) when the flag isn't
+        // given at all, defeating the documented "auto" intent.
+        argv.push("-ngl".to_string());
+        argv.push(ngl.to_string());
+        argv.push("-t".to_string());
+        argv.push(threads.to_string());
+        if mlock {
+            argv.push("--mlock".to_string());
+        }
+        if no_mmap {
+            argv.push("--no-mmap".to_string());
+        }
+        argv.extend_from_slice(extra_args);
+        argv
+    }
+
     /// Load a model into llama-server by restarting it with the new model.
     /// llama-server loads models at startup and doesn't support runtime hot-swapping,
     /// so we must restart it with the new model path.
@@ -1473,7 +1622,8 @@ impl NativeEngineClient {
         let mlock = Self::get_mlock();
         let no_mmap = Self::get_no_mmap();
         let mut extra_args = Self::get_llama_server_args();
-        if let Some(servers) = rpc_servers.filter(|s| !s.is_empty()) {
+        let distributed_servers = rpc_servers.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(servers) = distributed_servers {
             // Refuse with the reason, rather than handing llama-server a flag it exits
             // on. Otherwise the failure is a bare "invalid argument: --rpc", which reads
             // like a malformed command line rather than a build configured without
@@ -1488,23 +1638,24 @@ impl NativeEngineClient {
                 ));
             }
             eprintln!("[model-load] Distributed inference enabled: --rpc {servers}");
-            extra_args.push("--rpc".to_string());
-            extra_args.push(servers.to_string());
-            if let Some(split) = tensor_split.filter(|s| !s.is_empty()) {
-                eprintln!("[model-load] Tensor split: -ts {split}");
-                extra_args.push("-ts".to_string());
-                extra_args.push(split.to_string());
-            }
             // Route by tensor class, not by equal layer share. `-ts` says how much
             // goes where; it does not say *which tensors*, so llama-server spreads whole
             // layers -- attention, KV, lm_head included -- across the link. `-ot` is the
             // flag that names them, and it was documented in a unit test but never
             // passed here, so the intent had no path to the process at all.
+            //
+            // The flag order/combination is built by one pure helper so the contract
+            // (--rpc always with non-empty servers, -ts/-ot only when non-empty) is
+            // covered by a unit test without spawning llama-server.
+            let distributed =
+                Self::distributed_extra_args(distributed_servers, tensor_split, tensor_override);
+            if let Some(split) = tensor_split.filter(|s| !s.is_empty()) {
+                eprintln!("[model-load] Tensor split: -ts {split}");
+            }
             if let Some(ot) = tensor_override.filter(|s| !s.is_empty()) {
                 eprintln!("[model-load] Tensor class override: -ot {ot}");
-                extra_args.push("-ot".to_string());
-                extra_args.push(ot.to_string());
             }
+            extra_args.extend(distributed);
         }
         // LoRA / adapter passthrough: GHOSTLINK_LORA_PATH (or settings.lora_path)
         // comma-separated list of adapter GGUF paths -> --lora <path> each.
@@ -1521,42 +1672,26 @@ impl NativeEngineClient {
             .unwrap_or("model")
             .to_string();
 
-        // Build the command:
-        //   llama-server -m <model> --alias <name> --host <host> --port <port> -c <ctx> [-ngl <n>] [-t <n>] -np <n> [--cont-batching]
+        // Build the command. The argv (including any --rpc/-ts/-ot tail) is
+        // produced by `llama_server_argv`, the same pure function the unit tests
+        // assert on, so a distributed load cannot drift from its tested flags.
         let build_cmd = |bind_port: u16, args: &[String]| -> Command {
-            let mut cmd = Command::new(&bin);
-            cmd.arg("-m").arg(&normalized_path);
-            cmd.arg("--alias").arg(&alias);
-            cmd.arg("--host").arg(&host);
-            cmd.arg("--port").arg(bind_port.to_string());
-            cmd.arg("-c").arg(ctx.to_string());
-            cmd.arg("-np").arg(parallel_slots.to_string());
-            if parallel_slots > 1 {
-                // Only meaningful with more than one slot: lets llama-server
-                // start decoding a newly-admitted request instead of
-                // batching strictly by arrival order.
-                cmd.arg("--cont-batching");
-            }
-            // Always pass -ngl, including -1 ("let llama-server decide /
-            // offload all it can" per get_ngl()'s doc comment). Previously
-            // this was gated on `ngl >= 0`, which silently omitted the flag
-            // for -1 — and llama-server defaults -ngl to 0 (CPU-only) when
-            // the flag isn't given at all, defeating the documented "auto"
-            // intent on any launch path where GHOSTLINK_VRAM_GB/
-            // GHOSTLINK_LLAMA_NGL aren't set. scripts/run_native_llama_server_stack.sh
-            // and validate_native_llama_server.sh already pass `-ngl -1`
-            // explicitly, confirming this build of llama-server accepts it.
-            cmd.arg("-ngl").arg(ngl.to_string());
-            cmd.arg("-t").arg(threads.to_string());
-            if mlock {
-                cmd.arg("--mlock");
-            }
-            if no_mmap {
-                cmd.arg("--no-mmap");
-            }
-            for arg in args {
-                cmd.arg(arg);
-            }
+            let argv = Self::llama_server_argv(
+                &bin,
+                &normalized_path,
+                &alias,
+                &host,
+                bind_port,
+                ctx,
+                ngl,
+                threads,
+                parallel_slots,
+                mlock,
+                no_mmap,
+                args,
+            );
+            let mut cmd = Command::new(&argv[0]);
+            cmd.args(&argv[1..]);
             cmd.stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .stdin(Stdio::null());
@@ -2948,6 +3083,174 @@ mod tests {
     #[test]
     fn parse_llama_build_id_returns_none_on_empty_input() {
         assert_eq!(NativeEngineClient::parse_llama_build_id(""), None);
+    }
+
+    #[test]
+    fn parse_llama_build_id_reads_commit_from_new_version_format() {
+        // llama.cpp 1.3.0-dev prints "build 1, commit <hash>" inside the
+        // parentheses. The fingerprint must be the hash, not the whole group.
+        let output =
+            "version: 1.3.0-dev (build 1, commit 1eaa305)\nbuilt with GNU 12.2.0 for Linux x86_64";
+        assert_eq!(
+            NativeEngineClient::parse_llama_build_id(output),
+            Some("1eaa305".to_string())
+        );
+    }
+
+    #[test]
+    fn parse_llama_build_id_does_not_return_the_parenthesized_blob() {
+        // Regression: the old implementation returned the entire group, so a
+        // coordinator and a peer with the same commit but different build
+        // metadata compared unequal and the peer was excluded as a mismatch.
+        let output = "version: 1.3.0-dev (build 1, commit 1eaa305)";
+        assert_ne!(
+            NativeEngineClient::parse_llama_build_id(output),
+            Some("build 1, commit 1eaa305".to_string())
+        );
+        assert_eq!(
+            NativeEngineClient::parse_llama_build_id(output).as_deref(),
+            Some("1eaa305")
+        );
+    }
+
+    #[test]
+    fn parse_llama_build_id_returns_none_without_a_commit_hash() {
+        // "build 1" has no hex token of hash length; treating it as a
+        // fingerprint would be a false identity.
+        assert_eq!(
+            NativeEngineClient::parse_llama_build_id("version: 1 (build 1)"),
+            None
+        );
+    }
+
+    #[test]
+    fn distributed_extra_args_emits_rpc_ts_and_ot_in_order() {
+        let extra = NativeEngineClient::distributed_extra_args(
+            Some("10.0.0.29:50052"),
+            Some("0.5,0.5"),
+            Some("ffn=RPC0[10.0.0.29:50052]"),
+        );
+        assert_eq!(
+            extra,
+            vec![
+                "--rpc".to_string(),
+                "10.0.0.29:50052".to_string(),
+                "-ts".to_string(),
+                "0.5,0.5".to_string(),
+                "-ot".to_string(),
+                "ffn=RPC0[10.0.0.29:50052]".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn distributed_extra_args_without_split_is_rpc_only() {
+        assert_eq!(
+            NativeEngineClient::distributed_extra_args(Some("10.0.0.29:50052"), None, None),
+            vec!["--rpc".to_string(), "10.0.0.29:50052".to_string()]
+        );
+    }
+
+    #[test]
+    fn empty_rpc_servers_is_single_node_not_rpc_with_split() {
+        // An empty --rpc value must not produce a bare `-ts` (llama-server would
+        // reject or misparse it); it is the single-node path.
+        assert!(NativeEngineClient::distributed_extra_args(
+            Some(""),
+            Some("0.5,0.5"),
+            Some("ffn=RPC0[x]")
+        )
+        .is_empty());
+        assert!(NativeEngineClient::distributed_extra_args(Some("   "), None, None).is_empty());
+    }
+
+    #[test]
+    fn single_node_extra_args_are_empty() {
+        assert!(NativeEngineClient::distributed_extra_args(None, None, None).is_empty());
+        assert!(NativeEngineClient::distributed_extra_args(Some("  "), None, None).is_empty());
+    }
+
+    #[test]
+    fn distributed_argv_includes_rpc_tensor_split_and_override() {
+        let extra = NativeEngineClient::distributed_extra_args(
+            Some("10.0.0.29:50052"),
+            Some("0.5,0.5"),
+            Some("ffn=RPC0[10.0.0.29:50052]"),
+        );
+        let argv = NativeEngineClient::llama_server_argv(
+            "/app/bin/llama-server",
+            "/models/model.gguf",
+            "model",
+            "127.0.0.1",
+            8080,
+            4096,
+            -1,
+            4,
+            1,
+            false,
+            false,
+            &extra,
+        );
+        assert_eq!(argv[0], "/app/bin/llama-server");
+        assert!(argv
+            .windows(2)
+            .any(|w| w[0] == "--rpc" && w[1] == "10.0.0.29:50052"));
+        assert!(argv.windows(2).any(|w| w[0] == "-ts" && w[1] == "0.5,0.5"));
+        assert!(argv
+            .windows(2)
+            .any(|w| w[0] == "-ot" && w[1] == "ffn=RPC0[10.0.0.29:50052]"));
+        let rpc = argv.iter().position(|a| a == "--rpc").unwrap();
+        let ts = argv.iter().position(|a| a == "-ts").unwrap();
+        let ot = argv.iter().position(|a| a == "-ot").unwrap();
+        assert!(rpc < ts && ts < ot, "--rpc must precede -ts/-ot: {argv:?}");
+        // -ngl must still be present, including the -1 CPU-split value.
+        assert!(argv.windows(2).any(|w| w[0] == "-ngl" && w[1] == "-1"));
+    }
+
+    #[test]
+    fn single_node_argv_omits_rpc_ts_and_ot() {
+        let extra = NativeEngineClient::distributed_extra_args(None, None, None);
+        assert!(extra.is_empty());
+        let argv = NativeEngineClient::llama_server_argv(
+            "llama-server",
+            "model.gguf",
+            "model",
+            "127.0.0.1",
+            8080,
+            4096,
+            0,
+            4,
+            1,
+            false,
+            false,
+            &extra,
+        );
+        assert!(
+            !argv
+                .iter()
+                .any(|a| a == "--rpc" || a == "-ts" || a == "-ot"),
+            "single-node argv must not carry distributed flags: {argv:?}"
+        );
+        assert!(argv.windows(2).any(|w| w[0] == "-ngl" && w[1] == "0"));
+    }
+
+    #[test]
+    fn parse_llama_build_id_finds_version_on_later_line() {
+        // llama-server --version writes the banner to stderr with empty stdout;
+        // the caller joins the streams with a newline, so the combined stream
+        // starts with an empty line. A "first line" parser would return None
+        // here, which disabled fingerprint checks and dropped distributed
+        // inference. Scan lines instead.
+        let output = "\nversion: 1.3.0-dev (build 1, commit 1eaa305)\nbuilt with GNU 12.2.0 for Linux x86_64";
+        assert_eq!(
+            NativeEngineClient::parse_llama_build_id(output),
+            Some("1eaa305".to_string())
+        );
+        // A non-version line before the banner must not hide it either.
+        assert_eq!(
+            NativeEngineClient::parse_llama_build_id("some warning\nversion: 1 (da296d6)"),
+            Some("da296d6".to_string())
+        );
     }
 
     #[test]

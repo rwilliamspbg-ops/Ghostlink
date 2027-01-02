@@ -187,3 +187,35 @@ Unlike §9 (which states no multi-node runtime behavior was exercised), this add
 
 - `crates/ghost-link/src/main.rs` (+15 lines): health-wait before contributor advertisement.
 - `crates/ghost-link/src/rpc_cluster.rs` (+1/-1): `RPC_ADMISSION_TTL` 30 s → 300 s.
+
+---
+
+## 12. Status note (2027-01-01, `docs/roadmap-truth`)
+
+This note supersedes only the *status* statements below. The historical sections above remain a point-in-time record and were not rewritten.
+
+### What changed since the audit
+
+- **`rpc_tls.rs` is no longer a scaffold/unwired module.** The contributor TLS terminator and coordinator pinned TLS client proxy are wired (`main.rs` `plan_rpc_tls_peers` / `spawn_client_proxy_pinned` / `run_tls_proxy`), `enable_rpc_tls` encrypts the `ggml-rpc` byte stream and fails closed on non-loopback binds with incomplete policy, and the dead-code allow is gone. §11's "still `#![allow(dead_code)]` and unwired" is therefore stale.
+- **Build-fingerprint/version mismatch:** mismatched peers are now excluded from distributed RPC and `/api/cluster/topology` surfaces `build_id_status`. The "threshold uncharacterized / only a handshake gates peers" caveat is narrowed for detection, but the mismatch threshold remains uncharacterized (small models still pass).
+- **`load_balance::rebalance()` still has zero callers**; real-path drain-and-restart and mid-token migration are not implemented (re-confirmed in the 2027-01-01 refresh).
+- **Cluster-aggregate HF VRAM sizing** now feeds the GUI download path (`handle_gui_model_download` sums local + peer VRAM when `distributed_inference` is on); the CLI pull path still sizes to local VRAM.
+- **LoRA/adapter passthrough, plugin registry/loader, and durable audit logging with rotation/export** were already shipped before this refresh (audit §3/§8); the "absent" rows for those are superseded.
+- **Full-stack release assets and install verification** are documented (`ux/full-release`, `890ae20`). GitHub release v3.0.1 assets on `main` remain CLI-only; the full bundle is published by the full-release workflow, not yet on `main`.
+- The docs refresh added `docs/INDEX.md`, a "Performance & UX hardening wave (2027-01-01)" section to `docs/ROADMAP.md`, and an Unreleased CHANGELOG entry.
+
+### Verification run for this refresh
+
+- `cargo test --workspace` — green (exit 0; all suites pass).
+- `go build ./...`, `go vet ./...`, `go test ./...` in `control-plane` — green.
+- `python3 scripts/verify_changelog_audit.py` — 42 citations resolve across 17 rows.
+- `./scripts/verify_no_stub_todos.sh` — clean.
+- markdownlint-cli2 — 0 issues across 182 markdown files.
+
+### Not run
+
+- GPU inference, real 7B/8B model loads, LAN/WAN two-node split or throughput measurement, WAN netem, container preflight, and CI workflow execution were not run. No distributed speedup or full-stack publication claim is made.
+
+### Net effect on the audit's conclusions
+
+The P0 "wire `rpc_tls.rs`" item is closed in code and documented, but only as opt-in TLS; mTLS between fabric nodes and mixed TLS/non-TLS fallback remain open. P1/P2 items marked absent (real-path rebalancing, OIDC, guardrails, model pin/rollback, per-tenant quotas) remain absent unless explicitly noted above. The audit's claim that the product is "materially behind" on wire encryption is too strong for the opt-in path, but still correct for mTLS and tenancy.

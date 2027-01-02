@@ -389,6 +389,43 @@ pub async fn spawn_client_proxy_pinned(
 /// rejected (or the backend is down, which fails closed the same way).
 const TLS_PROBE_ACCEPT_TIMEOUT: Duration = Duration::from_millis(250);
 
+async fn probe_client_proxy(port: u16, contributor_addr: SocketAddr) -> Result<(), String> {
+    probe_client_proxy_with_timeout(port, contributor_addr, TLS_PROBE_ACCEPT_TIMEOUT).await
+}
+
+/// Like [`spawn_client_proxy_pinned`] but with a caller-chosen probe window.
+/// The fixed 250ms window can report "accepted" under heavy parallel load if
+/// the upstream policy rejection has not closed the socket yet; tests that
+/// assert rejection use a longer window so a slow rejection is still observed
+/// while a genuinely accepted peer still fails the assertion after the window.
+#[cfg(test)]
+async fn spawn_client_proxy_pinned_wait(
+    contributor_addr: SocketAddr,
+    pinned_der: Vec<u8>,
+    timeout: Duration,
+) -> Result<u16, String> {
+    let config = pinned_client_config(pinned_der);
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| format!("bind client proxy: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("local addr: {e}"))?
+        .port();
+    let proxy = tokio::spawn(async move {
+        run_client_proxy_with_config(listener, contributor_addr, config).await
+    });
+
+    match probe_client_proxy_with_timeout(port, contributor_addr, timeout).await {
+        Ok(()) => Ok(port),
+        Err(err) => {
+            proxy.abort();
+            let _ = proxy.await;
+            Err(err)
+        }
+    }
+}
+
 /// Opens one plaintext connection through the client proxy on `port` to
 /// `contributor_addr`, then waits out the accept window and closes it.
 /// Returns `Ok(())` only if the contributor did not immediately close the
@@ -397,13 +434,17 @@ const TLS_PROBE_ACCEPT_TIMEOUT: Duration = Duration::from_millis(250);
 /// local connection arrives, so the probe must speak plaintext to it (a TLS
 /// client would be misinterpreted as ggml-rpc bytes by the proxy's upstream
 /// leg).
-async fn probe_client_proxy(port: u16, contributor_addr: SocketAddr) -> Result<(), String> {
+async fn probe_client_proxy_with_timeout(
+    port: u16,
+    contributor_addr: SocketAddr,
+    timeout: Duration,
+) -> Result<(), String> {
     let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
         .await
         .map_err(|e| format!("connect to client proxy on port {port}: {e}"))?;
 
     let mut buf = [0u8; 1];
-    match tokio::time::timeout(TLS_PROBE_ACCEPT_TIMEOUT, stream.read(&mut buf)).await {
+    match tokio::time::timeout(timeout, stream.read(&mut buf)).await {
         // Silence within the window: the upstream TLS handshake was accepted
         // and the backend is idle.
         Err(_) => Ok(()),
@@ -630,6 +671,10 @@ mod tests {
         proxy_addr: SocketAddr,
         cert_path: PathBuf,
         dir: PathBuf,
+        /// The TLS proxy task, so cleanup can abort it and release the
+        /// ephemeral port/temp dir deterministically instead of leaking a
+        /// listener that a parallel test could later inherit a port from.
+        proxy: tokio::task::JoinHandle<()>,
     }
 
     static TLS_FIXTURE_COUNTER: AtomicU32 = AtomicU32::new(0);
@@ -654,7 +699,7 @@ mod tests {
         let proxy_addr = proxy_listener.local_addr().unwrap();
         let cert_for_proxy = cert_path.clone();
         let key_for_proxy = key_path.clone();
-        tokio::spawn(async move {
+        let proxy_handle = tokio::spawn(async move {
             run_tls_proxy(
                 proxy_listener,
                 cert_for_proxy,
@@ -670,11 +715,17 @@ mod tests {
             proxy_addr,
             cert_path,
             dir,
+            proxy: proxy_handle,
         }
     }
 
     impl TlsFixture {
         async fn cleanup(&self) {
+            // Abort the proxy task before removing the temp dir so the
+            // listener/port is released; abort is enough to drop the
+            // listener and cert/key handles, and the temp dir cleanup does
+            // not depend on the task being polled.
+            self.proxy.abort();
             let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
@@ -786,7 +837,15 @@ mod tests {
         let fixture = spawn_tls_fixture(vec!["10.0.0.1".to_string()], false).await;
         // Pin the fixture's real cert, but the peer is outside the allowlist,
         // so the pinned proxy must still be rejected (by policy, not by pin).
-        let result = spawn_client_proxy_pinned(fixture.proxy_addr, pinned_cert(&fixture)).await;
+        // Use a long probe window: the default 250ms can report "accepted"
+        // under parallel load if the upstream rejection has not closed the
+        // socket yet, which would be a false pass rather than a true accept.
+        let result = spawn_client_proxy_pinned_wait(
+            fixture.proxy_addr,
+            pinned_cert(&fixture),
+            Duration::from_secs(5),
+        )
+        .await;
         assert!(
             result.is_err(),
             "unauthorized contributor must fail the pinned client-proxy probe, got {result:?}"

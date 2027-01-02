@@ -1,0 +1,10 @@
+[2026-10-01 12:00:00] ggml_rpc_server: listening on 0.0.0.0:50052
+[2026-10-01 12:00:01] Accepted client connection from 172.31.0.12:53114
+[2026-10-01 12:00:01] RPC command received: GET_DEVICES
+[2026-10-01 12:00:02] RPC command received: LOAD_MODEL
+[2026-10-01 12:00:02] RPC command received: LOAD_TENSORS
+[2026-10-01 12:00:03] RPC command received: TRANSFER
+[2026-10-01 12:00:04] RPC command received: COMPUTE
+[2026-10-01 12:00:04] RPC command received: COMPUTE
+[2026-10-01 12:00:05] RPC command received: COMPUTE
+[2026-10-01 12:00:05] Client connection closed

@@ -125,15 +125,22 @@ already on it. Source for both lives at
 shell if you'd rather not blind-trust a one-liner, that's a reasonable
 instinct.
 
-**What this does *not* give you**: the Go `control-plane` gateway or the
-built React GUI aren't published as standalone release assets today — only
-the `ghost-link` binary, its checksums, and an SBOM are (see
-[`scripts/release_bundle.sh`](scripts/release_bundle.sh)). The one-line
-install gets you the CLI and OpenAI-compatible API server; for the full
-browser GUI, use the build-from-source or Docker paths below. Release
-binaries cover x86_64 and arm64 on Linux and macOS and x86_64 on Windows;
-both install scripts detect the host architecture and fetch the matching
-tarball.
+**Default vs full stack.** The one-liner above is CLI-only: `ghost-link`
+plus its checksums and an SBOM — not the Go `control-plane` gateway or the
+built React GUI. For the full stack (CLI + control-plane + GUI +
+`ghostlink-studio.sh` start/stop launcher), `sh install.sh --full` downloads
+the published full-stack bundle for your platform/arch
+(`ghostlink-full-<platform>.tar.gz`, usually also `.tar.xz`, plus
+`SHA256SUMS-full-<platform>`) and verifies the archive checksum and every
+file in the bundle's `SHA256SUMS` before installing. A missing full asset, a
+missing checksum, or a checksum mismatch exits non-zero instead of installing
+a partial stack. Point it at a local or mirrored bundle with
+`--bundle-dir`, `--bundle-file`, `--bundle-url` or `GHOSTLINK_FULL_BUNDLE`;
+build one with Rust, Go and Node.js via
+`bash scripts/release_bundle.sh ./artifacts/release unsigned`.
+No installer downloads models or weights. See
+[DEPLOYMENT.md](docs/DEPLOYMENT.md#full-bundle-publication) for the per-platform
+asset names and the fail-closed behavior.
 
 ### Build from source (full stack, including the GUI)
 
@@ -418,8 +425,7 @@ cargo run -p ghost-link -- dashboard
 Every route below except `/health` requires `Authorization: Bearer <token>` —
 either an API key printed once at server startup (saved to `api_key.txt`),
 or a short-lived JWT exchanged for it via `POST /api/security/jwt/refresh`.
-API keys carry role-based access permissions (`Admin`, `Operator`, or `Viewer`)
-for single-operator access control. Full multi-user / multi-tenant RBAC remains an open roadmap item.
+API keys carry role-based access permissions (`Owner`, `Operator`, `Inference`, `Viewer`) for single-operator access control. Team/project namespacing and multi-user/multi-tenant RBAC remain open roadmap items.
 See [docs/API_REFERENCE.md](docs/API_REFERENCE.md) for full request/response examples
 and [docs/openapi.yaml](docs/openapi.yaml) for a machine-readable spec.
 
@@ -625,7 +631,7 @@ CI enforces the same checks across Ubuntu, Windows, and macOS.
 
 Ghostlink is positioned as a launch-ready open-source foundation with a strong demo story and public-facing collateral.
 
-*Note: `main` branch development is at `v2.7.0`.*
+*Note: `main` is at `v3.0.1`.*
 To publish: merge the release PR, then dispatch the publish workflows against the new tag (see [CONTRIBUTING.md](CONTRIBUTING.md#tag--release-publication-flow)).
 
 ### Current Strengths

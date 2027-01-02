@@ -1,0 +1,4 @@
+[2026-10-01 12:00:00] ggml_rpc_server: listening on 0.0.0.0:50052
+[2026-10-01 12:00:01] Accepted client connection from 172.31.0.12:53114
+[2026-10-01 12:00:01] RPC command received: GET_DEVICES
+[2026-10-01 12:00:02] Client connection closed
