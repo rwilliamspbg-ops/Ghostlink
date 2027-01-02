@@ -220,6 +220,51 @@ class DriftTests(unittest.TestCase):
         result = self.run_drift(baseline, current)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_mode_keyed_current_summary_passes(self):
+        # flow_perf_snapshot.py writes summary.json mode-keyed at top level
+        # ({"tcp": {...}, "inmem": {...}}), while baselines wrap in "modes".
+        # Production Gate passes that summary.json as --current.
+        baseline = {
+            "drift_policy": {"max_throughput_drop_ratio": 0.30, "max_p95_rise_ratio": 0.60},
+            "modes": {
+                "tcp": {"throughput_avg": 1000.0, "p95_avg": 10.0},
+                "inmem": {"throughput_avg": 5000.0, "p95_avg": 5.0},
+            },
+        }
+        current = {
+            "tcp": {"throughput_avg": 950.0, "p95_avg": 10.5, "micro_batch": 8},
+            "inmem": {"throughput_avg": 4900.0, "p95_avg": 5.2, "micro_batch": 8},
+        }
+        result = self.run_drift(baseline, current)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_mode_keyed_current_regression_fails(self):
+        baseline = {
+            "modes": {
+                "tcp": {"throughput_avg": 1000.0, "p95_avg": 10.0},
+                "inmem": {"throughput_avg": 5000.0, "p95_avg": 5.0},
+            }
+        }
+        current = {
+            "tcp": {"throughput_avg": 500.0, "p95_avg": 10.0},
+            "inmem": {"throughput_avg": 5000.0, "p95_avg": 5.0},
+        }
+        result = self.run_drift(baseline, current)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("throughput dropped", result.stdout)
+
+    def test_mode_keyed_current_missing_mode_fails(self):
+        baseline = {
+            "modes": {
+                "tcp": {"throughput_avg": 1000.0, "p95_avg": 10.0},
+                "inmem": {"throughput_avg": 5000.0, "p95_avg": 5.0},
+            }
+        }
+        current = {"tcp": {"throughput_avg": 1000.0, "p95_avg": 10.0}}
+        result = self.run_drift(baseline, current)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("missing baseline case", result.stdout)
+
     def test_legacy_throughput_regression_fails(self):
         baseline = {
             "modes": {
