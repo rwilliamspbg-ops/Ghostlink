@@ -3,10 +3,16 @@
 
 Accepted inputs
 ---------------
-Legacy single-configuration summary (what production-gate.yml uses)::
+Legacy single-configuration summary (committed baselines)::
 
     {"modes": {"tcp": {"throughput_avg": ..., "p95_avg": ...}, ...},
      "drift_policy": {...}}
+
+Mode-keyed summary (what `flow_perf_snapshot.py` writes to summary.json and
+production-gate.yml passes as --current)::
+
+    {"tcp": {"throughput_avg": ..., "p95_avg": ...},
+     "inmem": {"throughput_avg": ..., "p95_avg": ...}}
 
 Realistic matrix output from `flow_perf_snapshot.py --matrix`::
 
@@ -94,11 +100,25 @@ def cases_from(payload: dict, label: str) -> dict[str, dict]:
 
     modes = payload.get("modes")
     if not isinstance(modes, dict):
-        # Backwards-compatible single-summary input (legacy flat payload).
-        if "throughput_avg" in payload or "p95_avg" in payload:
-            modes = {"tcp": payload}
-        else:
-            raise ValueError("payload has no 'modes' object and no cell list")
+        # Mode-keyed summary: flow_perf_snapshot.py writes summary.json as
+        # {"tcp": {...metrics...}, "inmem": {...metrics...}} with no "modes"
+        # wrapper (other consumers read summary[mode] directly). Accept any
+        # top-level entry whose value carries the drift metrics.
+        modes = {
+            name: summary
+            for name, summary in payload.items()
+            if isinstance(summary, dict)
+            and ("throughput_avg" in summary or "p95_avg" in summary)
+        }
+        if not modes:
+            # Backwards-compatible single-summary input (legacy flat payload).
+            if "throughput_avg" in payload or "p95_avg" in payload:
+                modes = {"tcp": payload}
+            else:
+                raise ValueError(
+                    "payload has no 'modes' object, no mode-keyed summaries, "
+                    "and no cell list"
+                )
     return {
         name: {"base": summary, "policy": summary.get("drift_policy") or {}, "meta": {"mode": name}}
         for name, summary in modes.items()
